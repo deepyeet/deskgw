@@ -1065,11 +1065,14 @@ class InstallTest(unittest.TestCase):
         dest = Path(tempfile.mkdtemp(prefix="deskgw-install-", dir="/tmp"))
         out = io.StringIO()
         changed = install.install(dest, commit="a" * 40, out=out)
-        self.assertEqual(len(changed), 3)
+        self.assertEqual(len(changed), 4)  # + bin/desktop (D4)
         self.assertIn("update", out.getvalue())
         self.assertTrue((dest / "bin/deskgw.py").exists())
         self.assertTrue(os.access(dest / "bin/deskgw.py", os.X_OK))
         self.assertTrue((dest / "CONNECTOR.md").exists())
+        wrapper = (dest / "bin/desktop").read_text()
+        self.assertIn("--target vm", wrapper)
+        self.assertTrue(os.access(dest / "bin/desktop", os.X_OK))
         self.assertEqual((dest / "VERSION").read_text().strip(), "a" * 40)
         self.assertEqual(list(dest.rglob(".install-*")), [])  # no temp left
         # Second run: no changes, no diff.
@@ -1086,3 +1089,183 @@ class InstallTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class D4TargetTest(unittest.TestCase):
+    """DESIGN467 D4: targets, ssh transport, lost responses."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="deskgw-d4-", dir="/tmp")
+        self.gw = FakeGateway()
+        self.gw.api = 2
+
+    def helper(self, target="host", transport=None, suffix=None):
+        return Helper(
+            transport=transport or self.gw,
+            state=StateStore(root=self.root,
+                             suffix="@vm" if target == "vm" else ""),
+            sleep=lambda s: None, target=deskgw.TARGETS[target])
+
+    def test_state_isolation_between_targets(self):
+        host = self.helper("host"); vm = self.helper("vm")
+        self.assertNotEqual(host.state.path, vm.state.path)
+        self.assertTrue(vm.state.path.endswith("default@vm.json"))
+        host.screenshot()
+        self.assertIsNotNone(host.state.load()["shot_id"])
+        self.assertIsNone(vm.state.load()["shot_id"])
+
+    def test_lr_on_vm_refused_before_request(self):
+        vm = self.helper("vm")
+        with self.assertRaises(HelperError) as cm:
+            vm.lr("status")
+        self.assertEqual(cm.exception.error, "BAD_TARGET")
+        self.assertEqual(self.gw.requests, [])
+
+    def test_black_frame_guard_only_on_host(self):
+        self.gw.black = True
+        vm = self.helper("vm")
+        info = vm.screenshot()  # black terminal is a valid vm screen
+        self.assertTrue(info["base_stored"])
+        host = self.helper("host")
+        info = host.screenshot()
+        self.assertFalse(info["base_stored"])
+
+    def test_target_in_output(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = deskgw.main(["--target", "vm", "host-status"],
+                               helper=self.helper("vm"))
+        doc = json.loads(buf.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["target"], "vm")
+
+    # -- ssh transport -------------------------------------------------
+    def ssh(self, runner):
+        return deskgw.SshTransport(dest="muse-vm",
+                                   state_dir="/tmp/deskgw-1",
+                                   runner=runner)
+
+    def test_ssh_argv_literal(self):
+        seen = {}
+        class Proc:
+            returncode = 0
+            stdout = b"HTTP/1.1 200 OK\r\nContent-Type: " \
+                     b"application/json\r\n\r\n{}"
+        def runner(argv, input=None, capture_output=None, timeout=None):
+            seen["argv"] = argv; seen["input"] = input
+            return Proc()
+        status, headers, raw, _dt = self.ssh(runner)(
+            "POST", "/v1/host/batch", {"ops": []}, timeout=65,
+            headers={"Accept": "image/jpeg"})
+        self.assertEqual(status, 200)
+        self.assertEqual(seen["argv"][:3], ["ssh", "-T", "-o"])
+        self.assertIn("ControlPath=/tmp/deskgw-1/cm-%C", seen["argv"])
+        self.assertEqual(seen["argv"][-2], "muse-vm")
+        remote = seen["argv"][-1]
+        self.assertIn("--unix-socket "
+                      "/run/user/$(id -u)/deskgw/desktop.sock", remote)
+        self.assertIn("-X POST", remote)
+        self.assertIn("Accept:image/jpeg", remote)
+        self.assertTrue(remote.endswith("http://desktop/v1/host/batch"))
+        self.assertEqual(json.loads(seen["input"]), {"ops": []})
+
+    def test_ssh_validation_before_spawn(self):
+        def runner(*a, **k):
+            raise AssertionError("must not spawn")
+        for method, path, headers in [
+                ("DELETE", "/v1/host/batch", None),
+                ("POST", "/v1/host/batch;rm", None),
+                ("POST", "/v1/host/batch", {"X-Evil": "1"}),
+                ("POST", "../etc/passwd", None)]:
+            with self.assertRaises(HelperError):
+                self.ssh(runner)(method, path, {}, headers=headers)
+
+    def test_ssh_exit_codes(self):
+        def make(code):
+            class Proc:
+                returncode = code
+                stdout = b""
+            return lambda *a, **k: Proc()
+        with self.assertRaises(HelperError) as cm:
+            self.ssh(make(7))("POST", "/v1/host/batch", {})
+        self.assertEqual(cm.exception.error, "DESKTOP_UNAVAILABLE")
+        self.assertFalse(cm.exception.extra["input_delivered"])
+        for code in (28, 255):
+            with self.assertRaises(TransportError):
+                self.ssh(make(code))("POST", "/v1/host/batch", {})
+
+    def test_ssh_get_retries_once_batch_never(self):
+        calls = []
+        class Proc:
+            returncode = 255
+            stdout = b""
+        def runner(*a, **k):
+            calls.append(1); return Proc()
+        with self.assertRaises(TransportError):
+            self.ssh(runner)("GET", "/v1/host/status")
+        self.assertEqual(len(calls), 2)
+        calls.clear()
+        with self.assertRaises(TransportError):
+            self.ssh(runner)("POST", "/v1/host/batch", {})
+        self.assertEqual(len(calls), 1)
+
+    # -- lost responses --------------------------------------------------
+    def batch_with_response(self, status, raw, headers=None):
+        """api=2 helper whose batch POST returns (status, raw); the
+        outcome poll is served by the fake gateway."""
+        helper = self.helper("host")
+        helper.screenshot()
+        gw = self.gw
+        def transport(method, path, body=None, timeout=60,
+                      headers=None, fresh=False):
+            if path == "/v1/host/batch" and method == "POST":
+                gw.batches += 1
+                gw.outcomes[body["batch_id"]] = {
+                    "batch_id": body["batch_id"], "state": "done",
+                    "completed_ops": 1, "error": None}
+                return status, headers or {}, raw, 0.001
+            return gw(method, path, body, timeout, headers, fresh)
+        helper.transport = transport
+        return helper
+
+    def test_lost_response_variants_poll_never_resend(self):
+        for status, raw in [(502, b"<html>bad gateway</html>"),
+                            (504, b"<html>timeout</html>"),
+                            (500, b'{"error":"INTERNAL"}'),
+                            (200, b"<html>proxy page</html>")]:
+            self.setUp()
+            helper = self.batch_with_response(status, raw)
+            with self.assertRaises(HelperError) as cm:
+                helper.click(10, 10)
+            self.assertEqual(cm.exception.error, "CONNECTION_ERROR",
+                             (status, raw))
+            self.assertTrue(cm.exception.extra["do_not_resend"])
+            self.assertFalse(cm.exception.extra["outcome_unknown"])
+            self.assertEqual(self.gw.batches, 1)  # never resent
+            self.assertIsNone(helper.state.load()["shot_id"])
+
+    def test_busy_and_plain_401_do_not_poll(self):
+        helper = self.batch_with_response(
+            409, json.dumps({"error": "BUSY"}).encode())
+        base = helper.state.load()["shot_id"]
+        with self.assertRaises(HelperError) as cm:
+            helper.click(10, 10)
+        self.assertEqual(cm.exception.error, "BUSY")
+        self.assertEqual(helper.state.load()["shot_id"], base)
+        self.setUp()
+        helper = self.batch_with_response(401, b"unauthorized\n")
+        base = helper.state.load()["shot_id"]
+        with self.assertRaises(HelperError) as cm:
+            helper.click(10, 10)
+        self.assertEqual(cm.exception.error, "UNAUTHORIZED")
+        self.assertFalse(cm.exception.extra["input_delivered"])
+        self.assertEqual(helper.state.load()["shot_id"], base)
+
+    def test_desktop_unavailable_keeps_base(self):
+        helper = self.batch_with_response(
+            503, json.dumps({"error": "DESKTOP_UNAVAILABLE"}).encode())
+        base = helper.state.load()["shot_id"]
+        with self.assertRaises(HelperError) as cm:
+            helper.click(10, 10)
+        self.assertEqual(cm.exception.error, "DESKTOP_UNAVAILABLE")
+        self.assertEqual(helper.state.load()["shot_id"], base)

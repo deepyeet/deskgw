@@ -69,6 +69,11 @@ def install(dest, commit=None, dry_run=False, out=sys.stdout):
     for src_name, rel, mode in FILES:
         data = (HERE / src_name).read_bytes()
         plan.append((dest / rel, data, mode))
+    # bin/desktop: two-line wrapper for the vm target (D4).
+    plan.append((dest / "bin" / "desktop",
+                 b"#!/bin/sh\n"
+                 b'exec python3 "$(dirname "$0")/deskgw.py" '
+                 b'--target vm "$@"\n', 0o755))
     version = ((commit or source_commit()) + "\n").encode()
     plan.append((dest / "VERSION", version, 0o644))
     changed = []

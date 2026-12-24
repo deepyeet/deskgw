@@ -58,7 +58,9 @@ Never print or log the credential; it is a surrogate swapped in on egress.
 The trace records command name, timings and error code only -- never typed
 text, coordinates or images.
 """
-import argparse, http.client, json, math, os, re, secrets, ssl, stat, sys
+import argparse, http.client, json, math, os, re, secrets, ssl, stat
+import subprocess, sys
+from dataclasses import dataclass
 import time, urllib.error, urllib.parse, urllib.request
 
 BASE = "https://raspberrypi.tail1d4696.ts.net:8443"
@@ -74,6 +76,28 @@ CLEAR_BASE_ERRORS = {"OUTCOME_UNKNOWN", "SESSION_LOST", "STOPPED",
 # validation mirrors validate_host_batch bounds so a typo is refused
 # locally with the same limits the gateway would apply (U3 review 5).
 DESKTOP_W, DESKTOP_H = 1600, 1000
+
+
+@dataclass(frozen=True)
+class Target:
+    """One desktop surface (D4, DESIGN467): host = owner's Windows
+    desktop via Pi gateway (lease-armed, Lightroom alongside);
+    vm = agent-owned desktop on muse-vm (unix socket via ssh, or
+    /desktop/ through remote-mcp https). Same protocol, same
+    helper; state/base shots never shared between targets."""
+    name: str; base: str; host: str; provider: str; prefix: str
+    vias: tuple; default_via: str; ssh_dest: str
+    black_guard: bool; has_lr: bool
+
+
+TARGETS = {
+    "host": Target("host", BASE, HOST, "custom.deskgw", "",
+                   ("https",), "https", "", True, True),
+    "vm": Target("vm", "https://juju-muse.tail1d4696.ts.net",
+                 "juju-muse.tail1d4696.ts.net", "custom.juju_muse",
+                 "/desktop", ("ssh", "https"), "ssh", "muse-vm",
+                 False, False),
+}
 
 
 class HelperError(Exception):
@@ -118,13 +142,16 @@ class HttpTransport:
     """
     _REPEATABLE_PATHS = ("/v1/host/ack",)
 
-    def __init__(self, base=BASE, host=HOST):
+    def __init__(self, base=BASE, host=HOST, provider="custom.deskgw",
+                 prefix=""):
         parsed = urllib.parse.urlsplit(base)
         if parsed.scheme != "https" or (parsed.hostname or "") != host:
             raise HelperError("HOST_NOT_ALLOWED",
                               detail="gateway host is not allowlisted")
         self.base = base.rstrip("/")
         self.host = host
+        self.provider = provider
+        self.prefix = prefix
         self.port = parsed.port or 443
         self._conn = None
 
@@ -142,12 +169,17 @@ class HttpTransport:
         return parsed.hostname, parsed.port or 3130
 
     def _request_headers(self, path, headers):
+        # Proxy first (D4): without it there is no surrogate swap
+        # path, and dynamic_credentials may not even exist (the old
+        # baseline test error off the Muse VM).
+        self._proxy_endpoint()
         # Imported lazily: only present on the Muse VM, and tests
         # inject a fake transport instead of touching credentials.
         sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
         from dynamic_credentials import add_surrogate_to_request
-        req = urllib.request.Request(self.base + path, method="GET")
-        add_surrogate_to_request(req, "custom.deskgw",
+        req = urllib.request.Request(self.base + self.prefix + path,
+                                     method="GET")
+        add_surrogate_to_request(req, self.provider,
                                  allowed_hosts=[self.host])
         out = {"Content-Type": "application/json"}
         out.update(headers or {})
@@ -203,7 +235,8 @@ class HttpTransport:
                         self._conn = self._new_connection(timeout)
                     conn = self._conn
                 status, resp_headers, raw, will_close = self._send(
-                    conn, method, path, data, hdrs, timeout)
+                    conn, method, self.prefix + path, data, hdrs,
+                    timeout)
                 if fresh or will_close:
                     conn.close()
                     if conn is self._conn:
@@ -224,6 +257,96 @@ class HttpTransport:
                 raise TransportError(type(e).__name__) from None
 
 
+class SshTransport:
+    """VM desktop via ssh + curl --unix-socket (D4). Same call
+    signature/return as HttpTransport. Nothing user-supplied
+    reaches the remote shell: method, path, headers and timeout
+    are validated against fixed shapes before ssh starts; the
+    JSON body travels on stdin. curl exit 7 (socket missing/
+    refused) is DESKTOP_UNAVAILABLE -- nothing was sent. Every
+    other failure is TransportError (outcome unknown)."""
+    _PATH_RE = re.compile(r"^/v1/[A-Za-z0-9/_-]+$")
+    _REPEATABLE_PATHS = ("/v1/host/ack",)
+
+    def __init__(self, dest="muse-vm", state_dir=None, runner=None):
+        self.dest = dest
+        self.state_dir = state_dir
+        self._runner = runner or subprocess.run
+
+    def close(self):
+        pass
+
+    def _argv(self, method, path, headers, timeout):
+        if method not in ("GET", "POST"):
+            raise HelperError("BAD_METHOD", detail=method)
+        if not self._PATH_RE.match(path):
+            raise HelperError("BAD_PATH", detail=path)
+        accept = ""
+        for k, v in (headers or {}).items():
+            if k.lower() == "accept" and v == "image/jpeg":
+                accept = " -H Accept:image/jpeg"
+            else:
+                raise HelperError("BAD_HEADER", detail=k)
+        n = int(timeout)
+        if n != timeout or not 1 <= n <= 3600:
+            raise HelperError("BAD_TIMEOUT", detail=str(timeout))
+        remote = (
+            "exec curl -q -sS -i --http1.1 --max-time %d "
+            "--unix-socket /run/user/$(id -u)/deskgw/desktop.sock "
+            "-X %s -H Expect: -H Content-Type:application/json%s "
+            "--data-binary @- http://desktop%s"
+            % (n, method, accept, path))
+        argv = ["ssh", "-T", "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=15",
+                "-o", "ControlMaster=auto"]
+        if self.state_dir:
+            argv += ["-o",
+                     f"ControlPath={self.state_dir}/cm-%C",
+                     "-o", "ControlPersist=300"]
+        argv += [self.dest, remote]
+        return argv
+
+    def __call__(self, method, path, body=None, timeout=60,
+                 headers=None, fresh=False):
+        argv = self._argv(method, path, headers, timeout)
+        data = json.dumps(body).encode() if body is not None else b"{}"
+        repeatable = method == "GET" or path in self._REPEATABLE_PATHS
+        t0 = time.monotonic()
+        for attempt in range(2 if repeatable else 1):
+            try:
+                proc = self._runner(argv, input=data,
+                                    capture_output=True,
+                                    timeout=timeout + 30)
+            except Exception as e:
+                if attempt == 0 and repeatable:
+                    continue
+                raise TransportError(type(e).__name__) from None
+            if proc.returncode == 7:
+                raise HelperError(
+                    "DESKTOP_UNAVAILABLE", http=503,
+                    input_delivered=False,
+                    detail="desktop socket unreachable; nothing sent")
+            if proc.returncode != 0:
+                if attempt == 0 and repeatable:
+                    continue
+                raise TransportError(f"ssh/curl exit {proc.returncode}")
+            head, sep, raw = proc.stdout.partition(b"\r\n\r\n")
+            if not sep:
+                head, sep, raw = proc.stdout.partition(b"\n\n")
+            lines = head.decode("iso-8859-1", "replace").splitlines()
+            if not lines or not lines[0].startswith("HTTP/"):
+                raise TransportError("bad curl -i output")
+            status = int(lines[0].split()[1])
+            resp_headers = {}
+            for line in lines[1:]:
+                k, _, v = line.partition(":")
+                if k.strip():
+                    resp_headers[k.strip().lower()] = v.strip()
+            if 300 <= status < 400:
+                raise TransportError("redirect refused")
+            return status, resp_headers, raw, time.monotonic() - t0
+
+
 class StateStore:
     """Per-session chained-base state + trace, 0700 dir / 0600 files.
 
@@ -232,7 +355,7 @@ class StateStore:
     Two agents must use different DESKGW_SESSION values, or one agent's
     look becomes the other's base.
     """
-    def __init__(self, session=None, root=None):
+    def __init__(self, session=None, root=None, suffix=""):
         session = session or os.environ.get("DESKGW_SESSION") or "default"
         if not SESSION_RE.match(session):
             raise HelperError("BAD_SESSION",
@@ -244,8 +367,11 @@ class StateStore:
             if not os.path.isabs(root) or not os.path.isdir(root):
                 root = "/tmp"
         self.dir = os.path.join(root, f"deskgw-{os.getuid()}")
-        self.path = os.path.join(self.dir, session + ".json")
-        self.trace_path = os.path.join(self.dir, session + ".trace.jsonl")
+        # suffix "@vm" for the vm target (D4): "@" cannot occur in
+        # a session name, so targets can never share a base shot.
+        self.path = os.path.join(self.dir, session + suffix + ".json")
+        self.trace_path = os.path.join(
+            self.dir, session + suffix + ".trace.jsonl")
 
     def _ensure_dir(self):
         try:
@@ -615,7 +741,9 @@ def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
 class Helper:
     """Library layer; the CLI below is a thin command dispatch over it."""
 
-    def __init__(self, transport=None, state=None, sleep=time.sleep):
+    def __init__(self, transport=None, state=None, sleep=time.sleep,
+                 target=None):
+        self.target = target if target is not None else TARGETS["host"]
         self.transport = transport if transport is not None \
             else HttpTransport()
         self.state = state if state is not None else StateStore()
@@ -847,7 +975,8 @@ class Helper:
             raise HelperError(_err_doc(raw).get("error", "GATEWAY_ERROR"),
                               http=status)
         attempts = 1
-        while region is None and is_black_frame(raw) and attempts < 4:
+        while region is None and self.target.black_guard \
+                and is_black_frame(raw) and attempts < 4:
             self._ack_quiet(headers.get("x-shot-id"))
             self.sleep(1.0)
             status, headers, raw, _dt = self.call(
@@ -861,7 +990,7 @@ class Helper:
             raise HelperError("NO_SHOT_ID",
                               detail="gateway screenshot missing X-Shot-Id")
         path = save_image(raw, out)
-        black = is_black_frame(raw)
+        black = self.target.black_guard and is_black_frame(raw)
         # Pre-open tracking (U3 review 1): a successful shot proves the
         # session was open under this lease, whoever opened it. Record
         # it so a later close yields NEEDS_OPEN, not a silent re-open
@@ -979,7 +1108,7 @@ class Helper:
         next base; black frame clears the base and raises. Mutates
         and returns result."""
         shot_id = result.get("shot_id")
-        if is_black_frame(raw):
+        if self.target.black_guard and is_black_frame(raw):
             self.state.clear_base()
             result.update(path=save_image(raw, out), bytes=len(raw),
                           base_stored=False, do_not_resend=True,
@@ -1057,6 +1186,28 @@ class Helper:
             return self._batch_v2(ops, base, out, settle_ms)
         return self._batch_v1(ops, base, out)
 
+    def _lost_batch(self, batch_id, wait_s, t0, http=None):
+        """Batch response lost (connection, proxy 502, bare 500):
+        poll the batch_id outcome, clear the base, never resend.
+        Always raises."""
+        outcome = self._poll_batch_outcome(
+            batch_id, wait_s, deadline=t0 + 65 + wait_s)
+        self.state.clear_base()
+        extra = {"http": http} if http is not None else {}
+        if outcome is not None:
+            raise HelperError(
+                "CONNECTION_ERROR", outcome=outcome,
+                outcome_unknown=False, do_not_resend=True,
+                batch_id=batch_id,
+                detail="batch response lost; outcome recovered by "
+                       "batch_id, do not resend, base cleared, "
+                       "look before acting", **extra) from None
+        raise HelperError(
+            "CONNECTION_ERROR", outcome_unknown=True,
+            do_not_resend=True, batch_id=batch_id,
+            detail="batch outcome unknown; do not resend, base "
+                   "cleared, look before acting", **extra) from None
+
     def _batch_v2(self, ops, base, out, settle_ms):
         """One request per action (U6): batch_id + Accept image/jpeg;
         JPEG post-shot inline, JSON result in X-Deskgw-Result. A lost
@@ -1075,28 +1226,41 @@ class Helper:
                 "POST", "/v1/host/batch", body, timeout=60 + wait_s,
                 headers={"Accept": "image/jpeg"})
         except HelperError as e:
+            if e.error == "DESKTOP_UNAVAILABLE":
+                raise  # nothing sent; base stays valid
             if e.error != "CONNECTION_ERROR":
                 raise
-            outcome = self._poll_batch_outcome(
-                batch_id, wait_s, deadline=t0 + 65 + wait_s)
-            self.state.clear_base()
-            if outcome is not None:
-                raise HelperError(
-                    "CONNECTION_ERROR", outcome=outcome,
-                    outcome_unknown=False, do_not_resend=True,
-                    batch_id=batch_id,
-                    detail="batch response lost; outcome recovered by "
-                           "batch_id, do not resend, base cleared, "
-                           "look before acting") from None
-            raise HelperError(
-                "CONNECTION_ERROR", outcome_unknown=True,
-                do_not_resend=True, batch_id=batch_id,
-                detail="batch outcome unknown; do not resend, base "
-                       "cleared, look before acting") from None
+            self._lost_batch(batch_id, wait_s, t0)
         self._learn_api(
             headers=bheaders,
             positive=self._api1_positive(
                 status, doc=_err_doc(raw), headers=bheaders))
+        if not (raw.startswith(JPEG_MAGIC)
+                or raw.startswith(PNG_MAGIC)):
+            doc = _err_doc(raw)
+            if doc.get("error") == "DESKTOP_UNAVAILABLE":
+                # Desktop service never reached: nothing sent,
+                # base stays valid (D4).
+                raise HelperError(
+                    "DESKTOP_UNAVAILABLE", http=status,
+                    input_delivered=False,
+                    detail="desktop unavailable; nothing sent")
+            if status in (401, 403) and doc.get("error") == "NON_JSON":
+                # Plain-text auth refusal from remote-mcp before
+                # forwarding: nothing sent, keep base, do not poll.
+                raise HelperError(
+                    "UNAUTHORIZED" if status == 401 else "FORBIDDEN",
+                    http=status, input_delivered=False,
+                    detail="auth refused before forwarding; "
+                           "nothing sent")
+            if status in (200, 408) or status >= 500:
+                if doc.get("error") == "NON_JSON" or (
+                        status == 500
+                        and doc.get("error") == "INTERNAL"):
+                    # Proxy 502 HTML / bare 500: the click may have
+                    # landed. Same handling as a dropped connection.
+                    self._lost_batch(batch_id, wait_s, t0,
+                                     http=status)
         if raw.startswith(JPEG_MAGIC) or raw.startswith(PNG_MAGIC):
             # Inline post-shot: JPEG normally, PNG when the gateway
             # JPEG transcode fell back (U5/U6 review).
@@ -1350,6 +1514,9 @@ class Helper:
 
     # -- Lightroom via gateway -------------------------------------------------
     def lr(self, cmd, args=()):
+        if not self.target.has_lr:
+            raise HelperError("BAD_TARGET",
+                              detail="lr exists only on --target host")
         if cmd == "status":
             doc, _dt = self._json_or_die("GET", "/v1/lr/status")
             return doc
@@ -1398,6 +1565,10 @@ class Helper:
 
 def build_parser():
     ap = argparse.ArgumentParser(prog="deskgw.py")
+    ap.add_argument("--target", default=None,
+                    help="host (default) or vm; env DESKGW_TARGET")
+    ap.add_argument("--via", default=None,
+                    help="vm only: ssh (default) or https")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("host-status")
@@ -1532,19 +1703,48 @@ def _dispatch(helper, a):
     raise HelperError("BAD_CMD", detail=str(a.cmd))
 
 
+def make_helper(target_name, via):
+    target = TARGETS.get(target_name)
+    if target is None:
+        raise HelperError("BAD_TARGET", detail=str(target_name))
+    via = via or target.default_via
+    if via not in target.vias:
+        raise HelperError("BAD_VIA",
+                          detail=f"--via {via} not valid for "
+                                 f"--target {target.name}")
+    state = StateStore(suffix="@vm" if target.name == "vm" else "")
+    if via == "ssh":
+        transport = SshTransport(dest=target.ssh_dest,
+                                 state_dir=state.dir)
+    else:
+        transport = HttpTransport(base=target.base, host=target.host,
+                                  provider=target.provider,
+                                  prefix=target.prefix)
+    return Helper(transport=transport, state=state, target=target)
+
+
 def main(argv=None, helper=None):
     a = build_parser().parse_args(argv)
     cmd = a.cmd if a.cmd != "lr" else f"lr-{a.lr_cmd}"
+    target_name = a.target or os.environ.get("DESKGW_TARGET") or "host"
     t0 = time.monotonic()
     error = None
     try:
-        helper = helper if helper is not None else Helper()
+        if helper is None:
+            helper = make_helper(target_name, a.via)
+        if a.cmd == "lr" and not helper.target.has_lr:
+            raise HelperError("BAD_TARGET",
+                              detail="lr exists only on --target host")
         result = _dispatch(helper, a)
+        if isinstance(result, dict):
+            result = {"target": helper.target.name, **result}
         print(json.dumps(result))
         return 0
     except HelperError as e:
         error = e.error
-        print(json.dumps(e.payload()))
+        payload = e.payload()
+        payload.setdefault("target", target_name)
+        print(json.dumps(payload))
         return 1
     except TransportError as e:
         # Backstop (U3 review 3): every command prints one JSON object.
