@@ -1,5 +1,6 @@
 """deskgw host RDP service (DESIGN-RDP.md): lease-gated session, RAM
-screenshot cache, strict input batch with stale check, owner live view/STOP.
+screenshot cache, strict input batch with stale check, live view frames
+(owner page auth/arm/STOP live in owner_http.py on its own listener).
 
 Disabled by default: nothing here runs unless config host_rdp.enabled=true
 and validation passes (fail closed: lr API stays up, host routes refuse).
@@ -288,87 +289,6 @@ class ScreenshotCache:
         with self._lock:
             self._prune_locked()
             return len(self._shots)
-
-
-class OwnerAuth:
-    """Owner-page auth STUB (DESIGN-RDP s8): passkey is the recommended
-    final mechanism; this token stub is disabled unless a token hash is
-    configured, stores only the hash, and must not be enabled for real use
-    without the separate review (token + nftables) or passkey work.
-    Sessions: server-side, HttpOnly/Secure/SameSite=Strict cookie, 15-min
-    idle expiry, CSRF token required for STOP. The agent bearer never
-    authenticates here and owner sessions never authenticate the agent API.
-    """
-
-    IDLE_SECONDS = 900
-
-    def __init__(self, token_sha256=None, clock=time.time):
-        if token_sha256 is not None and (not isinstance(token_sha256, str)
-                                         or not _HEX64.match(token_sha256)):
-            raise PolicyError("owner token sha256 must be 64 lowercase hex")
-        self._hash = bytes.fromhex(token_sha256) if token_sha256 else None
-        self.clock = clock
-        self._sessions = {}  # sid -> {csrf, last_used}
-        self._lock = threading.Lock()
-        self.failures = 0
-
-    @property
-    def enabled(self):
-        return self._hash is not None
-
-    def login(self, token):
-        import hmac
-        if not self.enabled or not isinstance(token, str) or len(token) > 512:
-            self.failures += 1
-            return None
-        if not hmac.compare_digest(hashlib.sha256(token.encode()).digest(),
-                                   self._hash):
-            self.failures += 1
-            return None
-        sid = secrets.token_urlsafe(32)
-        csrf = secrets.token_urlsafe(32)
-        with self._lock:
-            self._sessions[sid] = {"csrf": csrf, "last_used": self.clock()}
-        return sid, csrf
-
-    def _session(self, cookie_header):
-        if not self.enabled or not cookie_header:
-            return None, None
-        sid = None
-        for part in cookie_header.split(";"):
-            part = part.strip()
-            if part.startswith("deskgw_owner="):
-                sid = part[len("deskgw_owner="):]
-        if not sid:
-            return None, None
-        with self._lock:
-            s = self._sessions.get(sid)
-            if s is None:
-                return None, None
-            if self.clock() - s["last_used"] > self.IDLE_SECONDS:
-                del self._sessions[sid]
-                return None, None
-            s["last_used"] = self.clock()
-            return sid, dict(s)
-
-    def authenticate(self, cookie_header):
-        return self._session(cookie_header)[1] is not None
-
-    def check_csrf(self, cookie_header, csrf):
-        import hmac
-        _, s = self._session(cookie_header)
-        return bool(s and csrf and hmac.compare_digest(csrf, s["csrf"]))
-
-    def logout(self, cookie_header):
-        sid, _ = self._session(cookie_header)
-        if sid:
-            with self._lock:
-                self._sessions.pop(sid, None)
-
-    @staticmethod
-    def cookie_header(sid):
-        return (f"deskgw_owner={sid}; HttpOnly; Secure; SameSite=Strict; "
-                f"Path=/owner; Max-Age={OwnerAuth.IDLE_SECONDS}")
 
 
 class HostService:

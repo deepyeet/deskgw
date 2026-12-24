@@ -315,51 +315,26 @@ Client surface mirrors the VM commands so agent muscle memory transfers:
 of desklib when target is `host`, plus `client.py desktop session host
 open|close|status`. No arm command in the client, ever.
 
-## 8. Live view and STOP (owner)
+## 8. Owner presence (U11, implemented)
 
-Purpose: the owner can watch a leased session from a phone and stop it in
-one tap, since RDP locks the physical console and "watching at the PC" is
-not possible. This is a separate trust domain from the agent API:
-
-- Routes under `/owner/*` on the same HTTPS listener (tailnet serve).
-  The client bearer does **not** authenticate here, and owner credentials
-  do not authenticate the agent API. No CORS, `Cache-Control: no-store`
-  on everything, strict rate limit on auth attempts.
-- Auth decision needed (section 13). Recommendation: WebAuthn passkey
-  registered by the owner, registration bootstrapped by a one-time code
-  from `deskgwctl` (peer-uid gated), session cookie HttpOnly/Secure/
-  SameSite=Strict, 15-minute idle expiry. Rationale: anything weaker
-  (shared token typed on the phone, tailnet identity header) must first
-  prove it cannot be spoofed by a local Pi user curling the loopback
-  listener with forged headers — the gateway binds loopback behind
-  tailscale serve, so header-based identity is only as strong as the
-  guarantee that nothing else can reach that port, which is false for
-  local uids. If passkey implementation cost in stdlib Python proves too
-  high (CBOR/COSE verification; `cryptography` is not currently a deskgw
-  dependency), the fallback is an owner token (256-bit, gateway stores
-  hash only) **plus** nftables denying agent uids egress to the gateway
-  port, and that combination gets its own review before use. The Windows
-  host must never be an approval/viewing device with stored owner
-  credentials reachable from the leased desktop itself — a leased agent
-  must not be able to approve, view, or stop-then-rearm itself. (Stopping
-  itself is harmless; the credential that could re-arm is not.)
-- Live view: `GET /owner/view` page + frame endpoint returning JPEG
-  (width <=1280, quality ~70) at most 1 fps, only while a viewer is
-  connected and a lease+session are active. Frame capture try-locks the
-  host lock and skips frames while a batch runs — viewing never delays
-  input or STOP. Frames are transcoded in RAM, never written to disk,
-  never cached beyond the current frame. Audit `view_start`/`view_stop`
-  with frame count and duration; not per-frame hashes.
-- STOP: `POST /owner/stop` (authenticated session + CSRF token) and
-  equivalently `deskgwctl revoke host`. Semantics: revoke lease, set
-  batch cancellation, terminate in-flight adapter subprocess if any,
-  disconnect + verified daemon teardown, clear screenshot cache, audit
-  `stop` with source (`owner_page`/`ctl`/`kill`). Target: input halted
-  within 2 s of the tap, measured in acceptance tests. STOP does not
-  require the session to be healthy; it works from `CONNECTING` and
-  `LOST` too. After STOP, re-arming is a fresh owner decision via ctl;
-  the page cannot arm in v1 (arming stays on the ctl socket; a passkey
-  arm flow is a later, separately reviewed step).
+Separate owner listener `127.0.0.1:58792` (loopback only), served
+as `tailscale serve 8444`; tailnet policy must allow the phone only,
+never the PC (a synced passkey in a PC browser the agent can drive
+would defeat the page). No `/owner/*` routes on the agent listener;
+the agent bearer is refused on the owner listener. Enrollment via
+`deskgwctl owner-enroll` one-time code (10m): phone registers an
+ES256 passkey, user verification required, attestation none; only
+the public credential is stored (0600). Page session (15m idle,
+HttpOnly/Secure/SameSite=Strict cookie + CSRF) covers live view
+(~1 fps JPEG, no-store) and STOP. Arming needs a fresh passkey
+assertion per arm over a server-side challenge bound to the exact
+mode/minutes/reason (single use, 2m); a page session alone can
+never arm. The agent may file a pending request
+(`POST /v1/session/request`, mode/minutes/reason) that the page and
+`deskgwctl pending` show; it grants nothing. All lease rules (max
+minutes, control reason, self-check gate, no renewal) apply
+unchanged; audit records `source: owner_page`. STOP remains
+instant, lease-scoped, and wins during CONNECTING and batches.
 
 ## 9. Audit
 

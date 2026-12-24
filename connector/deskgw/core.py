@@ -62,6 +62,9 @@ AUDIT_SCHEMA = {
     "credential_rotated": {"version"},
     "host_config_refused": {"reason"},
     "auth_failure": {"count", "surface"},
+    "session_request": {"mode", "minutes", "reason"},
+    "owner_enroll": {"credential_id_sha256"},
+    "owner_login": {"credential_id_sha256"},
     "grant_issue": {"op", "scope", "nonce"},
     "lr_op": {"op", "status", "body_sha256", "grant"},
 }
@@ -732,7 +735,68 @@ class Gateway:
         self.grants = GrantIssuer(signer, self.leases, self.audit, clock) if signer else None
         self.host_enabled = bool(host_enabled)
         self.host = None  # HostService, attached externally
+        self.owner = None  # OwnerService (U11), attached externally
         self.clock = clock
+        # Pending arm request (U11): agent-asked, owner-decided.
+        # Grants nothing; shown on the owner page / deskgwctl
+        # pending; expires in 30 minutes; one at a time.
+        self._pending = None
+        self._pending_lock = threading.Lock()
+
+    def arm_host(self, mode, minutes, reason, source="ctl"):
+        """Arm host with the self-check gate (U2), shared by
+        deskgwctl and the owner passkey page (U11): a failed
+        check refuses the arm naming the check, whichever surface
+        asked. All LeaseManager rules still apply."""
+        if self.host is not None:
+            failed = [c for c in self.host.run_selfcheck()
+                      if not c["ok"]]
+            if failed:
+                raise PolicyError(
+                    "host selfcheck failed: " + ", ".join(
+                        f"{c['name']} ({c['reason']})"
+                        for c in failed))
+        elif self.host_enabled:
+            raise PolicyError(
+                "host selfcheck failed: host_service (UNKNOWN)")
+        return self.leases.arm("host", minutes, reason, mode=mode,
+                               source=source)
+
+    def request_arm(self, mode, minutes, reason):
+        """Store a pending arm request (U11). Validation mirrors
+        arm (mode/minutes/reason) so the owner page never shows a
+        request that could not be armed; nothing is granted."""
+        if mode not in HOST_MODES:
+            raise PolicyError(f"host mode must be one of {HOST_MODES}")
+        if not isinstance(minutes, int) or isinstance(minutes, bool) \
+                or not 1 <= minutes <= self.leases.host_max_minutes:
+            raise PolicyError(
+                f"minutes must be 1..{self.leases.host_max_minutes}")
+        reason = str(reason or "")
+        if len(reason) > 200:
+            raise PolicyError("reason max 200 chars")
+        if mode == "control" and not reason.strip():
+            raise PolicyError("control lease requires a reason")
+        # Audit before store: an unaudited request is not shown.
+        self.audit.append("session_request", {
+            "mode": mode, "minutes": minutes, "reason": reason})
+        pending = {"mode": mode, "minutes": minutes,
+                   "reason": reason, "requested_at": self.clock(),
+                   "expires": self.clock() + 1800}
+        with self._pending_lock:
+            self._pending = pending
+        return dict(pending)
+
+    def pending_request(self):
+        with self._pending_lock:
+            if self._pending is not None \
+                    and self.clock() >= self._pending["expires"]:
+                self._pending = None
+            return dict(self._pending) if self._pending else None
+
+    def clear_pending(self):
+        with self._pending_lock:
+            self._pending = None
 
     def authorize_desktop(self, target, input_op=False):
         if target != "host" or not self.host_enabled:

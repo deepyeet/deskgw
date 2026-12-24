@@ -1,9 +1,13 @@
-"""deskgwctl local socket: arm/revoke/kill/clear/status/pair. Unix socket, peer-uid checked.
+"""deskgwctl local socket: arm/revoke/kill/clear/status/pair,
+owner-enroll (one-time passkey enrollment code, U11), pending
+(show the agent's pending arm request). Unix socket, peer-uid checked.
 Arm: `arm lr-write --minutes 480 --reason edits`;
      `arm host [--control] [--minutes 30] [--reason TEXT]` (view default,
      control requires reason, max 60, no renewal/upgrade; host_rdp must be
      enabled in gateway config or arm is refused).
 Stop host only (Lightroom unaffected): `revoke host`. `kill` stops all.
+Phone passkey page (separate listener) arms only with a per-arm
+assertion; `owner-enroll` prints its one-time enrollment code.
 
 Socket must live in 0700 deskgw-owned dir (/run/deskgw). Allowed uids are
 explicit config (Yiyang + deskgw itself); agent uid must not be listed.
@@ -84,26 +88,23 @@ class CtlServer:
             scope = req.get("scope")
             mode = req.get("mode")
             if scope == "host":
-                # Arming host refuses if the self-check fails, naming
-                # the check (U2). Fresh run each arm: a fixed binary/
-                # password/Pillow is picked up without a restart. The
-                # gateway itself stays up either way (Lightroom).
-                host = getattr(self.gw, "host", None)
-                if host is not None:
-                    failed = [c for c in host.run_selfcheck()
-                              if not c["ok"]]
-                    if failed:
-                        raise PolicyError(
-                            "host selfcheck failed: " + ", ".join(
-                                f"{c['name']} ({c['reason']})"
-                                for c in failed))
-                elif getattr(self.gw, "host_enabled", False):
-                    raise PolicyError(
-                        "host selfcheck failed: host_service (UNKNOWN)")
-            lease = self.gw.leases.arm(scope, req.get("minutes", 30),
-                                       req.get("reason", ""), mode=mode)
+                lease = self.gw.arm_host(
+                    mode or "view", req.get("minutes", 30),
+                    req.get("reason", ""), source="ctl")
+            else:
+                lease = self.gw.leases.arm(
+                    scope, req.get("minutes", 30),
+                    req.get("reason", ""), mode=mode, source="ctl")
             return {"ok": True, "expires": lease["expires"],
                     "lease_id": lease["lease_id"], "mode": lease.get("mode")}
+        if cmd == "owner-enroll":
+            owner = getattr(self.gw, "owner", None)
+            if owner is None or not owner.enabled:
+                raise PolicyError("owner passkey page not configured")
+            return {"ok": True, "code": owner.begin_enroll(),
+                    "expires_in": 600}
+        if cmd == "pending":
+            return {"ok": True, "pending": self.gw.pending_request()}
         if cmd == "revoke":
             scope = req.get("scope")
             if scope == "host":
@@ -156,6 +157,8 @@ def main(argv=None):
     sub.add_parser("clear")
     sub.add_parser("status")
     sub.add_parser("pair")
+    sub.add_parser("owner-enroll")
+    sub.add_parser("pending")
     args = p.parse_args(argv)
     req = {"cmd": args.cmd}
     if args.cmd == "arm":

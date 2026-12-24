@@ -45,7 +45,7 @@ Client has no session/arm commands. Relay URL must be tailnet-pinned
 `host.py`: lease-gated host session via desklib (input_level none=view /
 full=control), RAM screenshot cache (4 frames/32MiB/TTL 600s, random
 `s_host_` ids), strict batch schema + pixel stale check + intent audit
-before input, owner live view/STOP stub. Nothing runs unless config
+before input. Nothing runs unless config
 `host_rdp.enabled=true` with tailnet host, cert+binary sha256 pins and
 username; invalid config fails closed (lr stays up, `host_config_refused`
 audited). Config carries only the raw password file PATH
@@ -55,14 +55,34 @@ reads a password value. No host install is performed by this code; U0 spike
 Routes: `GET /v1/host/status` (bearer, no lease), `POST /v1/host/session`
 open|close, `POST /v1/host/screenshot` (+region), `GET
 /v1/host/screenshot/{id}`, `POST /v1/host/ack`, `POST /v1/host/batch`
-(control lease). Owner: `GET /owner/view`, `POST /owner/login`,
-`GET /owner/frame`, `POST /owner/stop` (separate auth stub; bearer invalid
-there; disabled unless `owner_token_sha256` set).
-Arm/stop (owner, ctl socket only):
+(control lease). `POST /v1/session/request` stores a pending arm
+request (mode/minutes/reason) for the owner page and grants nothing.
+Owner passkey page (U11, `owner_http.py` + `webauthn.py`): separate
+loopback listener `127.0.0.1:58792`, served as `tailscale serve
+8444` and reachable by the phone only (never the PC: a synced
+passkey in a PC browser the agent can drive would defeat it; the
+tailnet policy must enforce phone-only). No `/owner/*` routes exist
+on the agent listener and the agent bearer is refused on the owner
+listener. Disabled unless config `owner.enabled=true` with the exact
+https `origin` and matching `rp_id`; invalid config or a corrupt
+credential file fails closed (owner page off, agent/lr up, refusal
+audited). Enrollment: `deskgwctl owner-enroll` prints a one-time
+code (10m); the phone registers an ES256 passkey (user verification
+required, attestation none); only the public credential is stored
+(`/var/lib/deskgw/owner-passkey.json`, 0600). Page session (15m idle,
+CSRF) covers live view + STOP; every arm additionally needs a fresh
+passkey assertion over a server-side challenge bound to the exact
+mode/minutes/reason, so a stolen page session alone can never arm.
+`deskgwctl pending` shows the pending request. ES256 verification
+uses python3-cryptography when installed (role installs it) with a
+pure-Python public-key fallback.
+Arm/stop (owner, ctl socket):
 ```
 sudo -u deskgw /opt/deskgw/current/bin/deskgwctl arm host --minutes 30
 sudo -u deskgw /opt/deskgw/current/bin/deskgwctl arm host --control --minutes 15 --reason edits
 sudo -u deskgw /opt/deskgw/current/bin/deskgwctl revoke host
+sudo -u deskgw /opt/deskgw/current/bin/deskgwctl owner-enroll
+sudo -u deskgw /opt/deskgw/current/bin/deskgwctl pending
 ```
 Lease expiry/idle enforced by a 5s timer thread. Idle 10m closes the
 RDP session and suspends the lease until its original expiry (U10

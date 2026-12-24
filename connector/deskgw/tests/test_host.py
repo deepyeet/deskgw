@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from deskgw import Gateway, Ed25519Signer, PolicyError
 from deskgw.core import AuditLog
 from deskgw.ctl import CtlServer, ctl_request
-from deskgw.host import (HostConfig, HostError, HostService, OwnerAuth,
+from deskgw.host import (HostConfig, HostError, HostService,
                          ScreenshotCache)
 from deskgw.http_api import LrApi, RateLimiter
 
@@ -1003,13 +1003,11 @@ class TestInputVocabU8(unittest.TestCase):
 
 
 class TestHttpOwner(unittest.TestCase):
-    def _api(self, owner=True):
+    def _api(self):
         gw, svc, adapters, clock = make()
-        auth = OwnerAuth(hashlib.sha256(b"owner-secret").hexdigest(),
-                         clock=clock) if owner else None
         api = LrApi(gw, HASH, lambda op, body, grant: (200, {"ok": True}),
                     rate_limiter=RateLimiter(rate=1000, burst=1000),
-                    host=svc, owner=auth)
+                    host=svc)
         return gw, svc, adapters, api
 
     def test_host_http_flow_and_no_http_arm(self):
@@ -1050,41 +1048,24 @@ class TestHttpOwner(unittest.TestCase):
                          (403, "HOST_DISABLED"))
         self.assertEqual(api.handle("GET", "/owner/view", AUTH)[0], 404)
 
-    def test_owner_stub_separate_auth_stop(self):
+    def test_no_owner_routes_on_agent_listener(self):
+        # U11: owner page is a separate listener; every /owner/*
+        # path on the agent port is 404, bearer or not. Passkey
+        # flows are covered in test_owner.py.
         gw, svc, adapters, api = self._api()
         arm_open(gw, svc, mode="control")
-        # bearer does not authenticate owner routes
-        self.assertEqual(api.handle("GET", "/owner/frame", AUTH)[0], 401)
-        self.assertEqual(api.handle("POST", "/owner/stop", AUTH)[0], 401)
-        # wrong token, then right token
-        code, _, _, _ = api.handle("POST", "/owner/login", {},
-                                   b'{"token":"wrong"}', peer="phone")
-        self.assertEqual(code, 401)
-        code, _, body, hdr = api.handle("POST", "/owner/login", {},
-                                        b'{"token":"owner-secret"}',
-                                        peer="phone")
-        self.assertEqual(code, 200)
-        csrf = json.loads(body)["csrf"]
-        cookie = hdr["Set-Cookie"].split(";")[0]
-        self.assertIn("HttpOnly", hdr["Set-Cookie"])
-        self.assertIn("SameSite=Strict", hdr["Set-Cookie"])
-        # owner cookie does not authenticate agent API
-        self.assertEqual(api.handle("GET", "/v1/host/status",
-                                    {"Cookie": cookie})[0], 401)
-        code, ctype, body, hdr = api.handle("GET", "/owner/frame",
-                                            {"Cookie": cookie}, peer="phone")
-        self.assertEqual((code, ctype), (200, "image/jpeg"))
-        self.assertTrue(body.startswith(b"\xff\xd8"))
-        # STOP needs CSRF, then halts session+lease
-        self.assertEqual(api.handle("POST", "/owner/stop",
-                                    {"Cookie": cookie}, peer="phone")[0], 403)
-        code, _, body, _ = api.handle(
-            "POST", "/owner/stop",
-            {"Cookie": cookie, "X-CSRF-Token": csrf}, peer="phone")
-        self.assertEqual(code, 200)
-        self.assertFalse(gw.leases.active("host"))
-        self.assertIn(("disconnect",), adapters[0].calls)
-
+        for method, path in (("GET", "/owner/view"),
+                             ("GET", "/owner/frame"),
+                             ("POST", "/owner/login"),
+                             ("POST", "/owner/arm"),
+                             ("POST", "/owner/stop")):
+            self.assertEqual(
+                api.handle(method, path, AUTH, b"{}")[0], 404,
+                (method, path))
+            self.assertEqual(
+                api.handle(method, path, {}, b"{}")[0], 404,
+                (method, path))
+        self.assertTrue(gw.leases.active("host"))
 
 
 class TestErrorsSelfcheckTimingsU2(unittest.TestCase):
@@ -1931,7 +1912,10 @@ class TestReviewRegressions(unittest.TestCase):
             with self.assertRaises(PolicyError, msg=repr(doc)):
                 HostConfig.from_dict(doc)
         with self.assertRaises(PolicyError):  # owner hash wrong type
-            OwnerAuth(123)
+            __import__("deskgw.owner_http", fromlist=["OwnerConfig"])\
+                .OwnerConfig.from_dict({"enabled": True,
+                                        "origin": "http://x.ts.net",
+                                        "rp_id": "x.ts.net"})
 
     def _fail_audit(self, gw, events):
         orig = gw.audit.append

@@ -66,16 +66,14 @@ Rollback: set deskgw_repo_commit back to the previous SHA and re-run
 /opt/deskgw, /var/lib/deskgw, deskgw user.
 
 ## Host RDP (disabled by default, DESIGN-RDP)
-Release archive ships `deskgw` + `desklib`; role installs `python3-pil`;
+Release archive ships `deskgw` + `desklib`; role installs `python3-pil` and `python3-cryptography`;
 unit sets HOME/XDG_RUNTIME_DIR=/run/deskgw. Host stays off unless
 `deskgw_host_rdp_enabled: true` plus tailnet host, username, cert_sha256 and
 binary_sha256 pins (role asserts them, the binary checksum, and that the
 raw password file pre-exists as a 0600 regular file owned by deskgw — it is
 never read). The role merges only connection parameters + overlay PATH into
 config.json via `deskgw host-config` (stdin JSON); no password value ever
-passes through Ansible, the repo, or config. Owner live-view/STOP stub needs
-`deskgw_owner_token_sha256` (hash only; passkey is the recommended final
-mechanism). Still owner-side before any enable: U0 spike, ironrdp-agent
+passes through Ansible, the repo, or config. Owner passkey page (U11) needs `deskgw_owner_enabled: true` plus exact https `deskgw_owner_origin` and matching `deskgw_owner_rp_id`; it listens on loopback 58792 only, so serve it as `tailscale serve 8444` with a phone-only tailnet policy (never the PC) and enroll via `deskgwctl owner-enroll`. Still owner-side before any enable: U0 spike, ironrdp-agent
 binary install (pinned, root-owned), Windows firewall Pi-only 3389, tailnet
 ACL, and extending monolith nftables muse/muse2 egress drop to host:3389.
 Rollback: `deskgw_host_rdp_enabled: false`, re-run, revoke lease, remove

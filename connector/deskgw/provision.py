@@ -78,8 +78,11 @@ def provision(state_dir, relay_url=None, bind="127.0.0.1",
         # (0600 deskgw-owned; path only here, never a password value).
         "host_rdp": {"enabled": False,
                      "password_file": "/var/lib/deskgw/host-rdp-password"},
-        # Owner live-view/STOP auth stub: hash only, null = disabled.
-        "owner_token_sha256": None,
+        # Owner passkey page (U11): disabled by default. Enabling
+        # needs the exact https origin + RP id (tailscale serve
+        # 8444 -> 127.0.0.1:58792, phone-only) and enrollment via
+        # deskgwctl owner-enroll. No token/hash is stored here.
+        "owner": {"enabled": False},
     }
     _write_0600(seed_path, seed)
     try:
@@ -93,15 +96,16 @@ def provision(state_dir, relay_url=None, bind="127.0.0.1",
             "config_path": config_path}
 
 
-def merge_host_rdp(config_path, host_rdp, owner_token_sha256=None):
-    """Merge host_rdp block (+ owner token hash) into existing config.json,
-    preserving all other keys. Validates via HostConfig (a password *value*
-    field is refused; overlay path only). Atomic replace, mode 0600.
-    Returns True if the file changed."""
+def merge_host_rdp(config_path, host_rdp, owner=None):
+    """Merge host_rdp + owner blocks into existing config.json,
+    preserving all other keys. Validates via HostConfig/OwnerConfig
+    (a password *value* field is refused; overlay path only).
+    Atomic replace, mode 0600. Returns True if the file changed.
+    The pre-U11 owner_token_sha256 key is dropped, never honoured."""
     from .host import HostConfig
+    from .owner_http import OwnerConfig
     cfg = HostConfig.from_dict(host_rdp)  # validates; raises PolicyError
-    if owner_token_sha256 is not None and not _hex(owner_token_sha256, 64):
-        raise PolicyError("owner_token_sha256 must be 64 lowercase hex or null")
+    owner_cfg = OwnerConfig.from_dict(owner)
     st = os.lstat(config_path)
     if (st.st_mode & 0o077) or not os.path.isfile(config_path):
         raise PolicyError("config must be regular file mode 0600")
@@ -112,12 +116,15 @@ def merge_host_rdp(config_path, host_rdp, owner_token_sha256=None):
         block = {"enabled": False,
                  "password_file": block.get(
                      "password_file", "/var/lib/deskgw/host-rdp-password")}
+    owner_block = dict(owner) if owner_cfg.enabled else {"enabled": False}
     changed = config.get("host_rdp") != block or \
-        config.get("owner_token_sha256") != owner_token_sha256
+        config.get("owner") != owner_block or \
+        "owner_token_sha256" in config
     if not changed:
         return False
     config["host_rdp"] = block
-    config["owner_token_sha256"] = owner_token_sha256
+    config["owner"] = owner_block
+    config.pop("owner_token_sha256", None)
     tmp = config_path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:

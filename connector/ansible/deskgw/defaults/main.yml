@@ -47,6 +47,11 @@ deskgw_host_rdp_password_file: "/var/lib/deskgw/host-rdp-password"  # raw passwo
 deskgw_host_rdp_width: 1600
 deskgw_host_rdp_height: 1000
 deskgw_host_rdp_lease_max_minutes: 60
-# Owner live-view/STOP auth stub: SHA256 hex of owner token, "" = disabled.
-# Passkey is the recommended final mechanism (DESIGN-RDP s8).
-deskgw_owner_token_sha256: ""
+# Owner passkey page (U11, DESIGN-RDP s8): separate loopback
+# listener 127.0.0.1:58792, served as tailscale serve 8444 and
+# reachable by the phone only (tailnet policy, never the PC).
+# Origin must be the exact https serve origin; rp_id its hostname.
+deskgw_owner_enabled: false
+deskgw_owner_origin: ""        # e.g. https://<pi>.<tailnet>.ts.net:8444
+deskgw_owner_rp_id: ""         # e.g. <pi>.<tailnet>.ts.net
+deskgw_owner_port: 58792

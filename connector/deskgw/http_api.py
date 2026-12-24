@@ -1,8 +1,11 @@
-"""deskgw HTTP API: Lightroom (B2, DESIGN3) + host RDP (DESIGN-RDP).
+"""deskgw agent HTTP API: Lightroom (B2, DESIGN3) + host RDP.
 
-Host routes (/v1/host/*) need the client bearer + an owner-armed host lease;
-owner routes (/owner/*: live view + STOP) use a separate auth stub and the
-bearer does NOT authenticate there. Host is disabled unless configured.
+Host routes (/v1/host/*) need the client bearer + an owner-armed
+host lease. There are NO owner routes on this listener (U11):
+passkey arm/live/STOP live on the separate owner listener
+(owner_http.py, 58792), where the agent bearer is invalid.
+POST /v1/session/request only stores a pending arm request for
+the owner to decide; it grants nothing.
 
 deskgw.py helper --https/tailnet+bearer--> deskgw --bearer+signed grant--> lrcrelay
 
@@ -11,7 +14,8 @@ Grant seam (frozen): gateway constructs the exact relay request body
 bytes. Client body is never forwarded or hashed.
 Writes: leased lr-write grant if lease active (valid test+real), else
 auto lr-write-test grant (relay refuses it on real catalog -> LEASE_REQUIRED).
-No HTTP arm: leases only via deskgwctl local socket.
+No HTTP arm on this listener: leases via deskgwctl local socket
+or the owner passkey page (separate listener, per-arm assertion).
 """
 import base64
 import hashlib
@@ -231,7 +235,7 @@ class LrApi:
     -> (status, content_type, bytes, extra_headers)"""
 
     def __init__(self, gateway, client_bearer_sha256, relay,
-                 rate_limiter=None, clock=time.time, host=None, owner=None):
+                 rate_limiter=None, clock=time.time, host=None):
         if not re.fullmatch(r"[0-9a-f]{64}", client_bearer_sha256 or ""):
             raise PolicyError("client bearer sha256 must be 64 lowercase hex")
         self.gw = gateway
@@ -241,9 +245,10 @@ class LrApi:
         self.clock = clock
         self._relay_lock = threading.Lock()  # one relay op at a time
         self.host = host if host is not None else getattr(gateway, "host", None)
-        self.owner = owner
-        self._owner_rl = RateLimiter(rate=2.0, burst=2)      # live-view frames
-        self._owner_auth_rl = RateLimiter(rate=0.2, burst=5)  # login attempts
+        # Pending arm requests are audit-writing; cap their rate
+        # well below the general bucket so a bearer holder cannot
+        # flood the audit chain with requests.
+        self._request_rl = RateLimiter(rate=0.05, burst=2)
 
     def _auth(self, headers):
         auth = headers.get("authorization", "")
@@ -259,7 +264,8 @@ class LrApi:
     def handle(self, method, path, headers, body=b"", peer="unknown"):
         headers = {k.lower(): v for k, v in headers.items()}
         if path.startswith("/owner/"):
-            return self._owner(method, path, headers, body, peer)
+            # No owner routes on the agent listener (U11).
+            return self._json(404, {"error": "UNKNOWN_OP"})
         if not self.rl.allow(peer):
             return self._json(429, {"error": "RATE_LIMITED"})
         if not self._auth(headers):
@@ -268,11 +274,38 @@ class LrApi:
             return self._json(413, {"error": "BODY_TOO_LARGE"})
         if path.startswith("/v1/host/"):
             return self._host(method, path, body, headers)
-        # session status only; arming is ctl-only, never HTTP
         if path == "/v1/session/status" and method == "GET":
-            return self._json(200, {"leases": self.gw.leases.status()})
+            return self._json(200, {"leases": self.gw.leases.status(),
+                                    "pending": self.gw.pending_request()})
+        if path == "/v1/session/request" and method == "POST":
+            # Pending request only (U11): grants nothing, arms
+            # nothing; the owner decides on the passkey page or
+            # via deskgwctl. Without an owner page configured the
+            # old refusal stands.
+            if getattr(self.gw, "owner", None) is None:
+                return self._json(403, {"error": "ARM_VIA_DESKGWCTL"})
+            if not self._request_rl.allow(peer):
+                return self._json(429, {"error": "RATE_LIMITED"})
+            try:
+                doc = json.loads(body) if body else {}
+                if not isinstance(doc, dict) \
+                        or set(doc) - {"mode", "minutes", "reason"}:
+                    raise ValueError
+            except ValueError:
+                return self._json(400, {"error": "BAD_REQUEST"})
+            try:
+                pending = self.gw.request_arm(
+                    doc.get("mode", "view"), doc.get("minutes", 30),
+                    doc.get("reason", ""))
+            except PolicyError as e:
+                return self._json(400, {"error": "BAD_REQUEST",
+                                        "detail": str(e)[:200]})
+            return self._json(202, {"pending": {
+                "mode": pending["mode"],
+                "minutes": pending["minutes"],
+                "reason": pending["reason"]}})
         if path == "/v1/session/request":
-            return self._json(403, {"error": "ARM_VIA_DESKGWCTL"})
+            return self._json(405, {"error": "METHOD"})
         m = re.fullmatch(r"/v1/lr/([a-z-]+)(?:/([0-9]{1,19}))?", path)
         if not m:
             return self._json(404, {"error": "UNKNOWN_OP"})
@@ -510,51 +543,6 @@ class LrApi:
             "X-Body-Sha256": hashlib.sha256(data).hexdigest(),
             "X-Session-Epoch": str(shot.epoch)}
 
-    # -- owner live view / STOP (separate auth; bearer never valid here) --
-    def _owner(self, method, path, headers, body, peer):
-        no_store = {"Cache-Control": "no-store"}
-        if self.owner is None or not self.owner.enabled or self.host is None:
-            return 404, "application/json", _canon({"error": "OWNER_DISABLED"}), no_store
-        if path == "/owner/login" and method == "POST":
-            if not self._owner_auth_rl.allow(peer):
-                return 429, "application/json", _canon({"error": "RATE_LIMITED"}), no_store
-            try:
-                doc = json.loads(body) if body else {}
-            except ValueError:
-                doc = {}
-            result = self.owner.login(doc.get("token", "") if isinstance(doc, dict) else "")
-            if result is None:
-                if self.owner.failures % 10 == 0:
-                    self.gw.audit.append("auth_failure",
-                                         {"count": self.owner.failures,
-                                          "surface": "owner"})
-                return 401, "application/json", _canon({"error": "UNAUTHORIZED"}), no_store
-            sid, csrf = result
-            return 200, "application/json", _canon({"ok": True, "csrf": csrf}), \
-                {**no_store, "Set-Cookie": self.owner.cookie_header(sid)}
-        cookie = headers.get("cookie", "")
-        if path == "/owner/view" and method == "GET":
-            # Page itself carries no data; frame/stop require the session.
-            return 200, "text/html; charset=utf-8", _OWNER_PAGE.encode(), no_store
-        if not self.owner.authenticate(cookie):
-            return 401, "application/json", _canon({"error": "UNAUTHORIZED"}), no_store
-        if path == "/owner/frame" and method == "GET":
-            if not self._owner_rl.allow(peer):
-                return 429, "application/json", _canon({"error": "RATE_LIMITED"}), no_store
-            try:
-                jpeg = self.host.live_frame()
-            except HostError as e:
-                return e.status, "application/json", _canon({"error": e.code}), no_store
-            return 200, "image/jpeg", jpeg, no_store
-        if path == "/owner/stop" and method == "POST":
-            if not self.owner.check_csrf(cookie, headers.get("x-csrf-token", "")):
-                return 403, "application/json", _canon({"error": "CSRF"}), no_store
-            stopped = self.host.stop(source="owner_page")
-            return 200, "application/json", _canon({"ok": True, "stopped": stopped}), no_store
-        if path == "/owner/status" and method == "GET":
-            return 200, "application/json", _canon(self.host.status()), no_store
-        return 404, "application/json", _canon({"error": "UNKNOWN_OP"}), no_store
-
     def _preview(self, result, doc):
         for field in ("jpeg_b64", "image_b64", "preview_b64", "data_b64"):
             v = result.get(field)
@@ -569,36 +557,6 @@ class LrApi:
                 break
         return self._json(502, {"error": "PREVIEW_NO_IMAGE"})
 
-
-
-_OWNER_PAGE = """<!doctype html><html><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<title>deskgw owner</title></head><body>
-<h1>deskgw host session</h1>
-<div id=login><input id=tok type=password autocomplete=current-password
- placeholder="owner token"><button id=go>Log in</button></div>
-<div id=main hidden><img id=frame alt="live view" style="max-width:100%">
-<p id=st></p><button id=stop style="font-size:2em">STOP</button></div>
-<script>
-let csrf="";
-document.getElementById("go").onclick=async()=>{
- const r=await fetch("/owner/login",{method:"POST",
-  headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({token:document.getElementById("tok").value})});
- if(!r.ok){alert("login failed");return}
- csrf=(await r.json()).csrf;
- document.getElementById("login").hidden=true;
- document.getElementById("main").hidden=false; tick(); setInterval(tick,1000);};
-async function tick(){
- const r=await fetch("/owner/frame");
- if(r.ok){document.getElementById("frame").src=
-  URL.createObjectURL(await r.blob());}
- const s=await fetch("/owner/status");
- if(s.ok)document.getElementById("st").textContent=await s.text();}
-document.getElementById("stop").onclick=async()=>{
- await fetch("/owner/stop",{method:"POST",headers:{"X-CSRF-Token":csrf}});
- tick();};
-</script></body></html>"""
 
 
 def make_server(api, host, port):

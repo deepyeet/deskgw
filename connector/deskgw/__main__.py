@@ -12,8 +12,10 @@ import sys
 from .core import Gateway, PolicyError
 from .ctl import CtlServer
 from .ed25519 import Ed25519Signer
-from .host import HostConfig, HostService, OwnerAuth
+from .host import HostConfig, HostService
 from .http_api import LrApi, RelayClient, make_server
+from .owner_http import OwnerApi, OwnerConfig, OwnerService
+from .webauthn import cryptography_available
 from .provision import merge_host_rdp, provision
 from .selfcheck import run_selfcheck
 
@@ -90,10 +92,10 @@ def main(argv=None):
         return 0 if all(c["ok"] for c in checks) else 1
     if args.cmd == "host-config":
         doc = json.load(sys.stdin)
-        if not isinstance(doc, dict) or set(doc) - {"host_rdp", "owner_token_sha256"}:
-            raise PolicyError("stdin must be {host_rdp, owner_token_sha256}")
+        if not isinstance(doc, dict) or set(doc) - {"host_rdp", "owner"}:
+            raise PolicyError("stdin must be {host_rdp, owner}")
         changed = merge_host_rdp(args.config, doc.get("host_rdp"),
-                                 doc.get("owner_token_sha256"))
+                                 doc.get("owner"))
         print(json.dumps({"changed": changed}))
         return 0
     cfg = _load_config(args.config)
@@ -131,14 +133,26 @@ def main(argv=None):
         except Exception as e:
             print(f"deskgw orphan daemon disconnect failed: {e}",
                   file=sys.stderr, flush=True)
-        if cfg.get("owner_token_sha256"):
-            try:
-                owner = OwnerAuth(cfg["owner_token_sha256"])
-            except PolicyError as e:
-                # Malformed owner hash: owner page stays disabled, lr up.
-                gw.audit.append("host_config_refused",
-                                {"reason": str(e)[:200]})
-                owner = None
+    # Owner passkey page (U11): separate listener, disabled
+    # unless owner.enabled with exact origin/RP. Invalid config
+    # or a corrupt credential file fails closed (owner page off,
+    # agent/lr up, refusal audited). It only makes sense with
+    # host RDP enabled; arming a disabled host would refuse.
+    if host_cfg.enabled:
+        try:
+            owner_cfg = OwnerConfig.from_dict(cfg.get("owner"))
+            if owner_cfg.enabled:
+                owner = OwnerService(gw, owner_cfg)
+                if not cryptography_available():
+                    print("deskgw owner: python3-cryptography "
+                          "missing; pure-Python ES256 verify "
+                          "fallback in use", file=sys.stderr,
+                          flush=True)
+        except PolicyError as e:
+            gw.audit.append("host_config_refused",
+                            {"reason": str(e)[:200]})
+            owner = None
+            gw.owner = None
     import hashlib
     from .provision import pairing_encode
     gw.pairing_code = pairing_encode(
@@ -146,16 +160,27 @@ def main(argv=None):
         hashlib.sha256(cfg["relay_bearer"].encode()).hexdigest())
     api = LrApi(gw, cfg["client_bearer_sha256"],
                 RelayClient(cfg["relay_url"], cfg["relay_bearer"]),
-                host=host_svc, owner=owner)
+                host=host_svc)
     gw.leases.start_timer(interval=5.0)  # proactive expiry/idle teardown
     allowed = cfg.get("ctl_allowed_uids") or [os.getuid()]
     ctl = CtlServer(gw, cfg.get("ctl_socket", "/run/deskgw/ctl.sock"), allowed).start()
     srv = make_server(api, cfg.get("bind", "127.0.0.1"), cfg.get("port", 58791))
+    owner_srv = None
+    if owner is not None:
+        # Loopback only, fixed separate port (58792 default):
+        # tailscale serve 8444 -> here, phone-only by policy.
+        import threading
+        owner_srv = make_server(OwnerApi(gw, owner), "127.0.0.1",
+                                owner.cfg.port)
+        threading.Thread(target=owner_srv.serve_forever,
+                         daemon=True, name="deskgw-owner").start()
     try:
         srv.serve_forever()
     finally:
         gw.leases.stop_timer()
         ctl.stop()
+        if owner_srv is not None:
+            owner_srv.shutdown()
     return 0
 
 

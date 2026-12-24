@@ -85,10 +85,11 @@
       when: (vault_deskgw_deploy_key | default('') | length) > 100
       no_log: true
 
-    - name: Ensure git, python3 and Pillow (empty-Pi recreation)
+    - name: Ensure git, python3, Pillow, cryptography (empty-Pi recreation)
       # Pillow: gateway region crop / stale check / live-view transcode.
+      # cryptography: ES256 passkey verification (owner page, U11).
       ansible.builtin.apt:
-        name: [git, python3, python3-pil]
+        name: [git, python3, python3-pil, python3-cryptography]
         state: present
         update_cache: true
         cache_valid_time: 3600
@@ -316,7 +317,9 @@
           'password_file': deskgw_host_rdp_password_file,
           'width': deskgw_host_rdp_width, 'height': deskgw_host_rdp_height,
           'lease_max_minutes': deskgw_host_rdp_lease_max_minutes},
-          'owner_token_sha256': (deskgw_owner_token_sha256 or none)} | to_json }}
+          'owner': {'enabled': deskgw_owner_enabled | bool,
+          'origin': deskgw_owner_origin, 'rp_id': deskgw_owner_rp_id,
+          'port': deskgw_owner_port}} | to_json }}
       become: true
       become_user: "{{ deskgw_user }}"
       register: deskgw_host_config
