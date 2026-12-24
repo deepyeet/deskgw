@@ -24,6 +24,15 @@ Auth model:
   source=owner_page.
 - STOP needs only the page session + CSRF and never queues
   behind the host op lock (works during CONNECTING and batches).
+- Re-enrollment bumps a credential generation: challenges and
+  sessions from the old credential die, and an assertion verified
+  against a credential that was replaced mid-ceremony is refused
+  at commit (it can neither grant nor overwrite the new record
+  via a sign-count update).
+- Challenges and auth rate limits are per-purpose pools
+  (enroll/login/arm), so unauthenticated login spam cannot starve
+  the owner's arm or enrollment. An enroll submission burns its
+  one-time code atomically, success or failure.
 """
 import hashlib
 import hmac
@@ -48,7 +57,8 @@ OWNER_PORT = 58792
 ENROLL_CODE_TTL_S = 600
 CHALLENGE_TTL_S = 120
 SESSION_IDLE_S = 900
-MAX_CHALLENGES = 16
+# Per-purpose challenge pools: login spam fills only its own.
+MAX_CHALLENGES = {"enroll": 4, "login": 8, "arm": 8}
 MAX_BODY = 65536
 _HOSTNAME_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
@@ -126,7 +136,10 @@ class OwnerService:
         self.cfg = config
         self.clock = clock
         self._lock = threading.Lock()
+        # Serializes arm grant vs credential replacement commit.
+        self._arm_lock = threading.Lock()
         self._credential = self._load_credential()
+        self._credential_generation = 0
         self._enroll = None  # {code_hash, expires, attempts}
         self._challenges = {}  # challenge bytes -> record
         self._sessions = {}  # sid -> {csrf, last_used}
@@ -233,31 +246,44 @@ class OwnerService:
                 return enroll["code_hash"]
             return None
 
-    def _enroll_code_still_valid(self, code_hash):
+    def _claim_enroll_code(self, code_hash):
+        """Atomically burn the code if it is the live one. Called
+        at enroll submission: success or failure, the code is
+        spent, and a second ceremony issued under the same code
+        can never also register (no concurrent-enroll race)."""
         with self._lock:
             enroll = self._enroll
-            return bool(enroll and code_hash
-                        and self.clock() < enroll["expires"]
-                        and hmac.compare_digest(
-                            code_hash, enroll["code_hash"]))
-
-    def _consume_enroll_code(self):
-        with self._lock:
+            if enroll is None or not code_hash:
+                return False
+            if self.clock() >= enroll["expires"]:
+                self._enroll = None
+                return False
+            if not hmac.compare_digest(code_hash,
+                                       enroll["code_hash"]):
+                return False
             self._enroll = None
+            return True
 
     # -- challenges ------------------------------------------------------
-    def _issue_challenge(self, purpose, binding=None, session_id=None):
+    def _issue_challenge(self, purpose, binding=None, session_id=None,
+                         generation=None):
         challenge = secrets.token_bytes(32)
         with self._lock:
             now = self.clock()
             self._challenges = {
                 c: r for c, r in self._challenges.items()
                 if now < r["expires"]}
-            if len(self._challenges) >= MAX_CHALLENGES:
-                raise PolicyError("too many outstanding challenges")
+            outstanding = sum(
+                1 for r in self._challenges.values()
+                if r["purpose"] == purpose)
+            if outstanding >= MAX_CHALLENGES[purpose]:
+                raise PolicyError(
+                    f"too many outstanding {purpose} challenges")
             self._challenges[challenge] = {
                 "purpose": purpose, "binding": binding or {},
                 "session_id": session_id,
+                "generation": (self._credential_generation
+                               if generation is None else generation),
                 "expires": now + CHALLENGE_TTL_S}
         return challenge
 
@@ -273,20 +299,44 @@ class OwnerService:
             raise WebAuthnError("bad clientDataJSON") from None
         with self._lock:
             record = self._challenges.pop(presented, None)
+            generation = self._credential_generation
         if record is None or self.clock() >= record["expires"] \
                 or record["purpose"] != purpose \
                 or record["session_id"] != session_id:
             raise WebAuthnError("challenge unknown/expired/replayed")
+        # A challenge issued under a since-replaced credential is
+        # dead even if it survived in the pool (enroll also clears
+        # the pool; this is the belt to that braces). Enroll
+        # challenges are exempt: replacing the credential is
+        # their whole point, gated by the one-time code instead.
+        if purpose != "enroll" \
+                and record["generation"] != generation:
+            raise WebAuthnError(
+                "credential replaced since challenge issued")
         return presented, record["binding"]
 
     # -- sessions ----------------------------------------------------------
-    def _new_session(self):
+    def _new_session(self, generation=None):
         sid = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(32)
         with self._lock:
+            if generation is not None \
+                    and generation != self._credential_generation:
+                raise WebAuthnError(
+                    "credential replaced during ceremony")
             self._sessions[sid] = {"csrf": csrf,
                                    "last_used": self.clock()}
         return sid, csrf
+
+    def _credential_snapshot(self):
+        with self._lock:
+            return self._credential_generation, self._credential
+
+    def _check_generation(self, generation):
+        with self._lock:
+            if generation != self._credential_generation:
+                raise WebAuthnError(
+                    "credential replaced during ceremony")
 
     def session(self, cookie_header):
         sid = None
@@ -356,7 +406,10 @@ class OwnerService:
                 binding.get("enroll_code_hash", ""))
         except ValueError:
             code_hash = b""
-        if not self._enroll_code_still_valid(code_hash):
+        # Burn the code now, atomically: any failure below (bad
+        # ceremony, audit, persist) spends it, and no second
+        # ceremony under the same code can register.
+        if not self._claim_enroll_code(code_hash):
             raise WebAuthnError("enroll code invalid/expired")
         credential = verify_registration(
             credential_id=cred_id, client_data_json=client_data,
@@ -366,64 +419,95 @@ class OwnerService:
         self.gw.audit.append("owner_enroll", {
             "credential_id_sha256": hashlib.sha256(
                 credential.credential_id).hexdigest()})
-        self._persist_credential(credential)
-        with self._lock:
-            self._credential = credential
-            self._sessions.clear()  # old sessions die on re-enroll
-        self._consume_enroll_code()
-        return self._new_session()
+        # Commit under the arm lock so a lease cannot be granted
+        # under the old credential after the new one lands, and
+        # a sign-count persist cannot overwrite the new record.
+        with self._arm_lock:
+            with self._lock:
+                self._persist_credential(credential)
+                self._credential = credential
+                self._credential_generation += 1
+                generation = self._credential_generation
+                # Old sessions and every outstanding challenge
+                # (login/arm/enroll) die on re-enroll.
+                self._sessions.clear()
+                self._challenges.clear()
+        return self._new_session(generation)
 
     def login_options(self):
-        if self._credential is None:
+        generation, credential = self._credential_snapshot()
+        if credential is None:
             raise WebAuthnError("no passkey enrolled")
-        challenge = self._issue_challenge("login")
-        return self._assertion_options(challenge)
+        challenge = self._issue_challenge(
+            "login", generation=generation)
+        return self._assertion_options(challenge, credential)
 
-    def _assertion_options(self, challenge):
+    def _assertion_options(self, challenge, credential):
         return {
             "challenge": b64url_encode(challenge),
             "rpId": self.cfg.rp_id,
             "allowCredentials": [{
                 "type": "public-key",
-                "id": b64url_encode(
-                    self._credential.credential_id)}],
+                "id": b64url_encode(credential.credential_id)}],
             "userVerification": "required",
             "timeout": CHALLENGE_TTL_S * 1000}
 
     def _verify_assertion_doc(self, doc, purpose, session_id=None):
+        """Verify an assertion and commit its sign count.
+        Returns (binding, generation). The credential is
+        snapshotted before verification and rechecked under the
+        lock at commit: if re-enrollment replaced it mid-ceremony
+        this refuses, grants nothing, and never persists the old
+        record over the new one."""
         cred_id, client_data, auth_data, signature = \
             _credential_fields(
                 doc, ("clientDataJSON", "authenticatorData",
                       "signature"))
-        if self._credential is None:
+        generation, credential = self._credential_snapshot()
+        if credential is None:
             raise WebAuthnError("no passkey enrolled")
         challenge, binding = self._take_challenge(
             client_data, purpose, session_id=session_id)
         sign_count = verify_assertion(
-            credential=self._credential, credential_id=cred_id,
+            credential=credential, credential_id=cred_id,
             client_data_json=client_data,
             authenticator_data=auth_data, signature=signature,
             challenge=challenge, origin=self.cfg.origin,
             rp_id=self.cfg.rp_id)
-        # Clone detection: a nonzero counter must strictly rise.
-        if sign_count and self._credential.sign_count \
-                and sign_count <= self._credential.sign_count:
-            raise WebAuthnError("sign count did not increase")
-        if sign_count != self._credential.sign_count:
-            updated = Credential(
-                self._credential.credential_id,
-                self._credential.x, self._credential.y, sign_count)
-            self._persist_credential(updated)
-            with self._lock:
+        with self._lock:
+            if generation != self._credential_generation \
+                    or self._credential is None \
+                    or not hmac.compare_digest(
+                        self._credential.credential_id,
+                        credential.credential_id):
+                raise WebAuthnError(
+                    "credential replaced during ceremony")
+            current = self._credential
+            # Clone detection: once a nonzero counter is on
+            # record, every assertion must strictly rise --
+            # a presented zero is a regression, not "no counter
+            # support", and must never reset the stored count.
+            # Zero-on-zero (synced passkeys) stays accepted.
+            if current.sign_count \
+                    and sign_count <= current.sign_count:
+                raise WebAuthnError("sign count did not increase")
+            if sign_count > current.sign_count:
+                updated = Credential(
+                    current.credential_id, current.x, current.y,
+                    sign_count)
+                self._persist_credential(updated)
                 self._credential = updated
-        return binding
+        return binding, generation, credential.credential_id
 
     def login(self, doc):
-        self._verify_assertion_doc(doc, "login")
+        _binding, generation, cred_id = \
+            self._verify_assertion_doc(doc, "login")
+        self._check_generation(generation)
         self.gw.audit.append("owner_login", {
             "credential_id_sha256": hashlib.sha256(
-                self._credential.credential_id).hexdigest()})
-        return self._new_session()
+                cred_id).hexdigest()})
+        # Final generation check is atomic with session creation.
+        return self._new_session(generation)
 
     def arm_options(self, session_id, mode, minutes, reason):
         # Validate exactly as arm would, so the challenge binds
@@ -438,27 +522,39 @@ class OwnerService:
             raise PolicyError("reason max 200 chars")
         if mode == "control" and not reason.strip():
             raise PolicyError("control lease requires a reason")
-        if self._credential is None:
+        generation, credential = self._credential_snapshot()
+        if credential is None:
             raise WebAuthnError("no passkey enrolled")
         challenge = self._issue_challenge(
             "arm", binding={"mode": mode, "minutes": minutes,
                             "reason": reason},
-            session_id=session_id)
-        return self._assertion_options(challenge)
+            session_id=session_id, generation=generation)
+        return self._assertion_options(challenge, credential)
 
     def arm(self, session_id, doc):
         mode, minutes, reason = doc.get("mode"), doc.get("minutes"), \
             doc.get("reason", "")
-        binding = self._verify_assertion_doc(
-            doc.get("credential"), "arm", session_id=session_id)
-        if binding != {"mode": mode, "minutes": minutes,
-                       "reason": reason}:
-            raise WebAuthnError(
-                "arm values differ from the challenged values")
-        lease = self.gw.arm_host(mode, minutes, reason,
-                                 source="owner_page")
-        self.gw.clear_pending()
-        return lease
+        # Held across verify+grant: re-enrollment commit waits,
+        # so the lease is granted under the credential that was
+        # current at verification, never after its replacement.
+        with self._arm_lock:
+            binding, generation, _cred = \
+                self._verify_assertion_doc(
+                    doc.get("credential"), "arm",
+                    session_id=session_id)
+            if binding != {"mode": mode, "minutes": minutes,
+                           "reason": reason}:
+                raise WebAuthnError(
+                    "arm values differ from the challenged values")
+            self._check_generation(generation)
+            with self._lock:
+                live = session_id in self._sessions
+            if not live:
+                raise WebAuthnError("page session no longer live")
+            lease = self.gw.arm_host(mode, minutes, reason,
+                                     source="owner_page")
+            self.gw.clear_pending()
+            return lease
 
 
 def _credential_fields(doc, response_fields):
@@ -505,7 +601,12 @@ class OwnerApi:
     def __init__(self, gateway, owner):
         self.gw = gateway
         self.owner = owner
-        self._auth_rl = _RateLimiter(rate=0.2, burst=10)
+        # Per-purpose buckets (peer is the tailscale-serve proxy,
+        # so buckets are effectively global): login spam cannot
+        # spend the arm or enroll budget.
+        self._auth_rls = {
+            purpose: _RateLimiter(rate=0.2, burst=10)
+            for purpose in ("enroll", "login", "arm")}
         self._frame_rl = _RateLimiter(rate=2.0, burst=2)
 
     @staticmethod
@@ -598,22 +699,22 @@ class OwnerApi:
                   session):
         owner = self.owner
         if path == "/owner/enroll/options" and method == "POST":
-            if not self._auth_rl.allow(peer):
+            if not self._auth_rls["enroll"].allow(peer):
                 return self._json(429, {"error": "RATE_LIMITED"})
             return self._json(200, owner.enroll_options(
                 doc.get("code", "")))
         if path == "/owner/enroll" and method == "POST":
-            if not self._auth_rl.allow(peer):
+            if not self._auth_rls["enroll"].allow(peer):
                 return self._json(429, {"error": "RATE_LIMITED"})
             new_sid, csrf = owner.enroll(doc.get("credential"))
             return self._json(200, {"ok": True, "csrf": csrf}, {
                 "Set-Cookie": owner.cookie_header(new_sid)})
         if path == "/owner/login/options" and method == "POST":
-            if not self._auth_rl.allow(peer):
+            if not self._auth_rls["login"].allow(peer):
                 return self._json(429, {"error": "RATE_LIMITED"})
             return self._json(200, owner.login_options())
         if path == "/owner/login" and method == "POST":
-            if not self._auth_rl.allow(peer):
+            if not self._auth_rls["login"].allow(peer):
                 return self._json(429, {"error": "RATE_LIMITED"})
             new_sid, csrf = owner.login(doc.get("credential"))
             return self._json(200, {"ok": True, "csrf": csrf}, {
@@ -639,14 +740,14 @@ class OwnerApi:
                 "X-Content-Type-Options": "nosniff"}
         if path == "/owner/arm/options" and method == "POST":
             self._require_csrf(headers, session)
-            if not self._auth_rl.allow(peer):
+            if not self._auth_rls["arm"].allow(peer):
                 return self._json(429, {"error": "RATE_LIMITED"})
             return self._json(200, owner.arm_options(
                 sid, doc.get("mode"), doc.get("minutes"),
                 doc.get("reason", "")))
         if path == "/owner/arm" and method == "POST":
             self._require_csrf(headers, session)
-            if not self._auth_rl.allow(peer):
+            if not self._auth_rls["arm"].allow(peer):
                 return self._json(429, {"error": "RATE_LIMITED"})
             lease = owner.arm(sid, doc)
             return self._json(200, {
@@ -685,7 +786,7 @@ enter the one-time code, register this phone's passkey.</p>
 <button id=arm>Arm with passkey</button>
 <button id=stop style="font-size:2em">STOP</button></div>
 <script>
-let csrf="",lastPending="";
+let csrf="",lastPending="",armEdited=false;
 const b64uToBuf=s=>{s=s.replace(/-/g,"+").replace(/_/g,"/");
  while(s.length%4)s+="=";const b=atob(s),u=new Uint8Array(b.length);
  for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u.buffer};
@@ -750,23 +851,44 @@ async function tick(){
   document.getElementById("pending").textContent=p?
    "Pending request: "+p.mode+" "+p.minutes+"m "+p.reason:"";
   const key=p?JSON.stringify([p.mode,p.minutes,p.reason]):"";
-  if(p&&key!==lastPending){
+  // A (changed) pending request prefills only fields the owner
+  // has not edited; it never overwrites their values. The
+  // pending text above still shows what the agent asked for.
+  if(p&&key!==lastPending&&!armEdited){
    document.getElementById("mode").value=p.mode;
    document.getElementById("minutes").value=p.minutes;
    document.getElementById("reason").value=p.reason}
   lastPending=key}}
+for(const id of ["mode","minutes","reason"])
+ document.getElementById(id).addEventListener("input",
+  ()=>{armEdited=true});
 document.getElementById("arm").onclick=async()=>{
  try{
   const body={mode:document.getElementById("mode").value,
    minutes:Number(document.getElementById("minutes").value),
    reason:document.getElementById("reason").value};
+  // Confirm the exact values before the passkey prompt, so UV
+  // is never a blind approval of changed/pending values.
+  if(!confirm("Arm "+body.mode+" for "+body.minutes+
+   " minutes?\nReason: "+(body.reason||"(none)")))return;
   const opts=await post("/owner/arm/options",body,
    {"X-CSRF-Token":csrf});
   await post("/owner/arm",
    {...body,credential:await assertWith(opts)},
    {"X-CSRF-Token":csrf});
-  tick();
+  armEdited=false;tick();
  }catch(e){alert("arm failed: "+e.message)}};
 document.getElementById("stop").onclick=async()=>{
- await post("/owner/stop",{},{"X-CSRF-Token":csrf});tick()};
+ try{
+  const r=await post("/owner/stop",{},{"X-CSRF-Token":csrf});
+  if(!r.stopped)document.getElementById("st").textContent=
+   "STOP: nothing was active";
+ }catch(e){
+  // STOP failure must be visible, never a silent rejection:
+  // the session may still be live.
+  document.getElementById("st").textContent=
+   "STOP FAILED: "+e.message+" (session may still be active)";
+  alert("STOP failed: "+e.message+
+   " -- session may still be active");}
+ tick()};
 </script></body></html>"""

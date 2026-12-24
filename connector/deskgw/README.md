@@ -64,18 +64,29 @@ passkey in a PC browser the agent can drive would defeat it; the
 tailnet policy must enforce phone-only). No `/owner/*` routes exist
 on the agent listener and the agent bearer is refused on the owner
 listener. Disabled unless config `owner.enabled=true` with the exact
-https `origin` and matching `rp_id`; invalid config or a corrupt
-credential file fails closed (owner page off, agent/lr up, refusal
-audited). Enrollment: `deskgwctl owner-enroll` prints a one-time
+https `origin` and matching `rp_id`. If enabled but unable to
+start (host RDP disabled, invalid config, corrupt credential
+file, owner port unavailable or equal to the agent port) startup
+fails closed: the daemon refuses to start, refusal audited,
+rather than running without the configured STOP/arm page. Enrollment: `deskgwctl owner-enroll` prints a one-time
 code (10m); the phone registers an ES256 passkey (user verification
 required, attestation none); only the public credential is stored
 (`/var/lib/deskgw/owner-passkey.json`, 0600). Page session (15m idle,
 CSRF) covers live view + STOP; every arm additionally needs a fresh
 passkey assertion over a server-side challenge bound to the exact
 mode/minutes/reason, so a stolen page session alone can never arm.
-`deskgwctl pending` shows the pending request. ES256 verification
+`deskgwctl pending` shows the pending request; on the page it
+prefills only fields the owner has not edited, arm asks for a
+confirm of the exact mode/minutes/reason before the passkey
+prompt, and a failed STOP is shown, never silent. Challenges and
+auth rate limits are per-purpose (enroll/login/arm) pools.
+Re-enrollment replaces the credential generation: old sessions
+and challenges die and a mid-ceremony assertion under the old
+credential is refused. An enroll submission burns its one-time
+code, success or failure. ES256 verification
 requires python3-cryptography (role installs it); if it is missing
-the owner page stays off (fail-closed, refusal audited) -- there is
+and the owner page is enabled the daemon refuses to start
+(fail-closed, refusal audited) -- there is
 no pure-Python fallback. Owner tests likewise need cryptography
 installed (venv) and skip without it.
 Arm/stop (owner, ctl socket):

@@ -623,6 +623,248 @@ class TestStopRaces(OwnerFixture):
             self.gw.sessions.get("host")["state"], "CLOSED")
 
 
+class TestU11ReviewFixes(OwnerFixture):
+    """U11 review major1-3 medium4-7 regressions."""
+
+    def test_challenge_issued_before_reenroll_dies(self):
+        self.enroll()
+        status, opts, _ = self.call("POST", "/owner/login/options", {})
+        self.assertEqual(status, 200)
+        assertion = self.auth.assert_(opts["challenge"])
+        # Re-enroll a different credential.
+        other = FakeAuthenticator(cred_id=b"phone-credential-2")
+        code = self.owner.begin_enroll()
+        status, eopts, _ = self.call(
+            "POST", "/owner/enroll/options", {"code": code})
+        self.assertEqual(status, 200)
+        status, _, _ = self.call(
+            "POST", "/owner/enroll",
+            {"credential": other.register(eopts["challenge"])})
+        self.assertEqual(status, 200)
+        # Old-credential login challenge/assertion: dead.
+        status, _, _ = self.call(
+            "POST", "/owner/login", {"credential": assertion})
+        self.assertEqual(status, 401)
+
+    def _swap_credential_during_verify(self):
+        """Patch verify_assertion to simulate a re-enrollment
+        commit landing mid-ceremony, then verify for real."""
+        import unittest.mock as mock
+        from deskgw import owner_http
+        from deskgw.webauthn import Credential
+        real = owner_http.verify_assertion
+        owner = self.owner
+
+        def swapping(**kw):
+            with owner._lock:
+                owner._credential = Credential(
+                    b"replacement-credential",
+                    owner._credential.x, owner._credential.y, 99)
+                owner._credential_generation += 1
+                owner._sessions.clear()
+                owner._challenges.clear()
+            return real(**kw)
+        return mock.patch.object(
+            owner_http, "verify_assertion", swapping)
+
+    def test_generation_recheck_login_mid_ceremony(self):
+        self.enroll()
+        with open(self.cred_file) as f:
+            before = f.read()
+        status, opts, _ = self.call("POST", "/owner/login/options", {})
+        assertion = self.auth.assert_(opts["challenge"])
+        with self._swap_credential_during_verify():
+            status, out, extra = self.call(
+                "POST", "/owner/login", {"credential": assertion})
+        self.assertEqual(status, 401, out)
+        self.assertNotIn("Set-Cookie", extra)
+        # Sign-count commit did not overwrite the replacement,
+        # in memory or on disk.
+        self.assertEqual(self.owner._credential.credential_id,
+                         b"replacement-credential")
+        with open(self.cred_file) as f:
+            self.assertEqual(f.read(), before)
+
+    def test_generation_recheck_arm_mid_ceremony(self):
+        self.enroll()
+        body = {"mode": "view", "minutes": 10, "reason": ""}
+        status, opts, _ = self.call(
+            "POST", "/owner/arm/options", body,
+            cookie=self.cookie, csrf=self.csrf)
+        self.assertEqual(status, 200)
+        assertion = self.auth.assert_(opts["challenge"])
+        with self._swap_credential_during_verify():
+            status, out, _ = self.call(
+                "POST", "/owner/arm",
+                {**body, "credential": assertion},
+                cookie=self.cookie, csrf=self.csrf)
+        self.assertEqual(status, 401, out)
+        self.assertIsNone(self.gw.leases.get("host"))
+
+    def test_page_pending_confirm_and_stop_visible(self):
+        status, page, _ = self.call("GET", "/")
+        self.assertEqual(status, 200)
+        page = page.decode()
+        # Pending prefill never overwrites owner-edited fields.
+        self.assertIn("armEdited", page)
+        self.assertIn("key!==lastPending&&!armEdited", page)
+        # Exact-value confirm before the passkey prompt.
+        self.assertIn('confirm("Arm "+body.mode', page)
+        self.assertIn("Reason: ", page)
+        # STOP failure is visible, not a silent rejection.
+        self.assertIn("STOP FAILED", page)
+        self.assertIn('alert("STOP failed: "', page)
+
+    def test_challenge_pools_are_per_purpose(self):
+        self.enroll()
+        for _ in range(8):  # fill the login pool
+            status, _, _ = self.call(
+                "POST", "/owner/login/options", {})
+            self.assertEqual(status, 200)
+        status, _, _ = self.call("POST", "/owner/login/options", {})
+        self.assertEqual(status, 403)  # login pool full
+        # Arm and enroll pools are untouched.
+        status, _, _ = self.call(
+            "POST", "/owner/arm/options",
+            {"mode": "view", "minutes": 10, "reason": ""},
+            cookie=self.cookie, csrf=self.csrf)
+        self.assertEqual(status, 200)
+        code = self.owner.begin_enroll()
+        status, _, _ = self.call(
+            "POST", "/owner/enroll/options", {"code": code})
+        self.assertEqual(status, 200)
+
+    def test_rate_buckets_are_per_purpose(self):
+        self.enroll()
+        hdrs = {"Origin": ORIGIN,
+                "Content-Type": "application/json",
+                "Cookie": self.cookie, "X-CSRF-Token": self.csrf}
+        codes = []
+        for _ in range(11):  # same peer: exhaust login bucket
+            code, _, _, _ = self.api.handle(
+                "POST", "/owner/login/options", hdrs, b"{}",
+                peer="phone")
+            codes.append(code)
+        self.assertEqual(codes[-1], 429)
+        # Arm bucket for the same peer still has budget.
+        code, _, _, _ = self.api.handle(
+            "POST", "/owner/arm/options", hdrs,
+            json.dumps({"mode": "view", "minutes": 10,
+                        "reason": ""}).encode(), peer="phone")
+        self.assertEqual(code, 200)
+
+    def test_sign_count_zero(self):
+        self.enroll()  # stored count 0
+        # Zero-on-zero (synced passkey) accepted repeatedly.
+        for _ in range(2):
+            status, opts, _ = self.call(
+                "POST", "/owner/login/options", {})
+            status, out, _ = self.call(
+                "POST", "/owner/login",
+                {"credential": self.auth.assert_(
+                    opts["challenge"], sign_count=0)})
+            self.assertEqual(status, 200, out)
+        self.login()  # nonzero count now on record
+        stored = self.owner._credential.sign_count
+        self.assertGreater(stored, 0)
+        # Presented zero after nonzero: regression, refused,
+        # stored count not reset.
+        status, opts, _ = self.call("POST", "/owner/login/options", {})
+        status, out, _ = self.call(
+            "POST", "/owner/login",
+            {"credential": self.auth.assert_(
+                opts["challenge"], sign_count=0)})
+        self.assertEqual(status, 401, out)
+        self.assertEqual(self.owner._credential.sign_count, stored)
+        self.login()  # legitimate rising count still works
+
+    def test_enroll_submission_burns_code(self):
+        # Failed ceremony burns the code: a second ceremony
+        # issued under it cannot register either.
+        code = self.owner.begin_enroll()
+        status, opts1, _ = self.call(
+            "POST", "/owner/enroll/options", {"code": code})
+        status, opts2, _ = self.call(
+            "POST", "/owner/enroll/options", {"code": code})
+        self.assertEqual((status, bool(opts1), bool(opts2)),
+                         (200, True, True))
+        status, _, _ = self.call(
+            "POST", "/owner/enroll",
+            {"credential": self.auth.register(
+                opts1["challenge"],
+                origin="https://evil.example.com")})
+        self.assertEqual(status, 401)
+        self.assertFalse(self.owner.enrolled)
+        status, _, _ = self.call(
+            "POST", "/owner/enroll",
+            {"credential": self.auth.register(opts2["challenge"])})
+        self.assertEqual(status, 401)
+        self.assertFalse(self.owner.enrolled)
+        # And the code itself no longer opens options.
+        status, _, _ = self.call(
+            "POST", "/owner/enroll/options", {"code": code})
+        self.assertEqual(status, 401)
+
+
+class TestOwnerStartupFailClosed(unittest.TestCase):
+    """Medium7: enabled-but-unstartable owner page refuses
+    startup (helper raises PolicyError; main audits + exits 1),
+    including port collision / agent-port equality."""
+
+    def _cfg(self, **owner):
+        base = {"enabled": True, "origin": ORIGIN, "rp_id": RP_ID,
+                "credential_file": "/tmp/deskgw-owner-startup.json"}
+        base.update(owner)
+        return {"owner": base}
+
+    def test_enabled_requires_host_and_valid_config(self):
+        from deskgw.__main__ import _configured_owner
+        gw, _svc, _a, _clock = make()
+        with self.assertRaises(PolicyError):
+            _configured_owner(gw, self._cfg(), host_enabled=False)
+        with self.assertRaises(PolicyError):
+            _configured_owner(
+                gw, self._cfg(origin="http://phone.tail123.ts.net"),
+                host_enabled=True)
+        # Disabled owner: no service, no refusal, host or not.
+        self.assertIsNone(_configured_owner(
+            gw, {"owner": {"enabled": False}}, host_enabled=False))
+        self.assertIsNone(_configured_owner(
+            gw, {}, host_enabled=True))
+
+    def test_startup_refusal_audits_and_returns_1(self):
+        from deskgw.__main__ import _owner_startup_refusal
+        gw, _svc, _a, _clock = make()
+        self.assertEqual(
+            _owner_startup_refusal(gw, PolicyError("boom")), 1)
+
+    @unittest.skipUnless(webauthn.cryptography_available(),
+                         "needs cryptography")
+    def test_port_collision_and_agent_port_equality(self):
+        import socket
+        from deskgw.__main__ import _bind_owner_server
+        gw, _svc, _a, clock = make()
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            cfg = OwnerConfig(
+                enabled=True, origin=ORIGIN, rp_id=RP_ID,
+                credential_file=os.path.join(tmp, "owner.json"))
+            owner = OwnerService(gw, cfg, clock=clock)
+            with self.assertRaises(PolicyError):
+                _bind_owner_server(gw, owner, cfg.port)
+            squatter = socket.socket()
+            squatter.bind(("127.0.0.1", 0))
+            squatter.listen(1)
+            try:
+                owner.cfg = OwnerConfig(
+                    enabled=True, origin=ORIGIN, rp_id=RP_ID,
+                    port=squatter.getsockname()[1],
+                    credential_file=cfg.credential_file)
+                with self.assertRaises(PolicyError):
+                    _bind_owner_server(gw, owner, 58791)
+            finally:
+                squatter.close()
+
+
 if __name__ == "__main__":
     unittest.main()
 

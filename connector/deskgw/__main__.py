@@ -33,6 +33,54 @@ def _load_config(path):
     return cfg
 
 
+def _configured_owner(gw, cfg, host_enabled):
+    """OwnerService for an explicitly enabled owner page, else
+    None. Raises PolicyError when owner.enabled is set but the
+    page cannot run (host RDP disabled, bad origin/RP, corrupt
+    credential file, python3-cryptography missing): startup is
+    fail-closed, the daemon refuses to run agent/lr surfaces
+    while the configured owner STOP/arm page is silently dead."""
+    owner_cfg = OwnerConfig.from_dict(cfg.get("owner"))
+    if not owner_cfg.enabled:
+        return None
+    if not host_enabled:
+        raise PolicyError(
+            "owner.enabled requires host_rdp.enabled")
+    return OwnerService(gw, owner_cfg)
+
+
+def _bind_owner_server(gw, owner, agent_port):
+    """Bind the owner listener or raise PolicyError. A port
+    collision (including owner.port == agent port) is a startup
+    refusal, never a crash after other surfaces started and
+    never a squatter silently serving the owner page."""
+    if isinstance(agent_port, int) \
+            and owner.cfg.port == agent_port:
+        raise PolicyError(
+            "owner.port must differ from the agent port")
+    try:
+        return make_server(OwnerApi(gw, owner), "127.0.0.1",
+                           owner.cfg.port)
+    except OSError as e:
+        raise PolicyError(
+            f"owner port {owner.cfg.port} unavailable: "
+            f"{e.strerror or e}") from None
+
+
+def _owner_startup_refusal(gw, error):
+    """Audit (best effort) + stderr for a fail-closed owner
+    startup refusal; returns the process exit code."""
+    try:
+        gw.audit.append("host_config_refused",
+                        {"reason": f"owner: {error}"[:200]})
+    except Exception:
+        pass
+    print(f"deskgw: owner page configured but cannot start: "
+          f"{error}; refusing to start", file=sys.stderr,
+          flush=True)
+    return 1
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="deskgw")
     sub = p.add_subparsers(dest="cmd")
@@ -133,23 +181,16 @@ def main(argv=None):
             print(f"deskgw orphan daemon disconnect failed: {e}",
                   file=sys.stderr, flush=True)
     # Owner passkey page (U11): separate listener, disabled
-    # unless owner.enabled with exact origin/RP. Invalid config
-    # or a corrupt credential file fails closed (owner page off,
-    # agent/lr up, refusal audited). It only makes sense with
-    # host RDP enabled; arming a disabled host would refuse.
-    if host_cfg.enabled:
-        try:
-            owner_cfg = OwnerConfig.from_dict(cfg.get("owner"))
-            if owner_cfg.enabled:
-                # Raises PolicyError if python3-cryptography is
-                # missing: ES256 fail-closed, owner page off,
-                # refusal audited below, agent/lr stay up.
-                owner = OwnerService(gw, owner_cfg)
-        except PolicyError as e:
-            gw.audit.append("host_config_refused",
-                            {"reason": str(e)[:200]})
-            owner = None
-            gw.owner = None
+    # unless owner.enabled with exact origin/RP. If it is
+    # enabled but cannot run (host disabled, invalid config,
+    # corrupt credential, cryptography missing) startup fails
+    # closed: refuse to start, refusal audited. Silently running
+    # without the configured STOP/arm page is the unsafe mode.
+    try:
+        owner = _configured_owner(gw, cfg, host_cfg.enabled)
+    except PolicyError as e:
+        gw.owner = None
+        return _owner_startup_refusal(gw, e)
     import hashlib
     from .provision import pairing_encode
     gw.pairing_code = pairing_encode(
@@ -158,17 +199,32 @@ def main(argv=None):
     api = LrApi(gw, cfg["client_bearer_sha256"],
                 RelayClient(cfg["relay_url"], cfg["relay_bearer"]),
                 host=host_svc)
-    gw.leases.start_timer(interval=5.0)  # proactive expiry/idle teardown
-    allowed = cfg.get("ctl_allowed_uids") or [os.getuid()]
-    ctl = CtlServer(gw, cfg.get("ctl_socket", "/run/deskgw/ctl.sock"), allowed).start()
-    srv = make_server(api, cfg.get("bind", "127.0.0.1"), cfg.get("port", 58791))
+    # Bind both listeners before starting ctl/timer/serving, so
+    # an owner port collision refuses startup with nothing else
+    # running (fail-closed, audited) instead of crashing after
+    # the agent surface came up.
+    agent_port = cfg.get("port", 58791)
     owner_srv = None
     if owner is not None:
         # Loopback only, fixed separate port (58792 default):
         # tailscale serve 8444 -> here, phone-only by policy.
+        try:
+            owner_srv = _bind_owner_server(gw, owner, agent_port)
+        except PolicyError as e:
+            gw.owner = None
+            return _owner_startup_refusal(gw, e)
+    try:
+        srv = make_server(api, cfg.get("bind", "127.0.0.1"),
+                          agent_port)
+    except BaseException:
+        if owner_srv is not None:
+            owner_srv.server_close()
+        raise
+    gw.leases.start_timer(interval=5.0)  # proactive expiry/idle teardown
+    allowed = cfg.get("ctl_allowed_uids") or [os.getuid()]
+    ctl = CtlServer(gw, cfg.get("ctl_socket", "/run/deskgw/ctl.sock"), allowed).start()
+    if owner_srv is not None:
         import threading
-        owner_srv = make_server(OwnerApi(gw, owner), "127.0.0.1",
-                                owner.cfg.port)
         threading.Thread(target=owner_srv.serve_forever,
                          daemon=True, name="deskgw-owner").start()
     try:
@@ -178,6 +234,8 @@ def main(argv=None):
         ctl.stop()
         if owner_srv is not None:
             owner_srv.shutdown()
+            owner_srv.server_close()
+        srv.server_close()
     return 0
 
 

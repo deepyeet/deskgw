@@ -9,8 +9,8 @@ ECDSA-SHA256 signature over authData || SHA256(clientDataJSON)
 verified with python3-cryptography only (the Pi deployment
 installs it; see ansible apt list). There is no pure-Python
 fallback: if cryptography is missing, verification fails
-closed and the owner page stays off (OwnerService refuses to
-construct enabled, __main__ audits the refusal) rather than
+closed (OwnerService refuses to construct enabled and
+__main__ refuses startup, auditing the refusal) rather than
 arming a lease on a hand-rolled ECDSA verify.
 
 CBOR decoding is a strict subset: definite lengths only, no
