@@ -186,3 +186,24 @@ With chained bases an act-and-see cycle is 2 requests (batch + post-shot
 fetch), down from 4. U5/U6 make it 1 request with a JPEG post-shot on
 api>=2; live re-measure (20 actions, `bench --keepalive`) is still owed
 against an owner-armed lease.
+
+## Targets: host vs vm (D4, DESIGN467)
+
+- `--target host` (default, env `DESKGW_TARGET`): Pi gateway over
+  Tailscale serve HTTPS; host RDP + Lightroom (`lr`); lease-gated,
+  owner-armed. Black-frame guard applies.
+- `--target vm`: agent-owned XFCE desktop on muse-vm (Xvfb :90),
+  same protocol, permanent control lease (no owner arming).
+  `--via ssh` (default): SSH alias `muse-vm` + `curl --unix-socket`
+  to the desktop service socket. `--via https`: remote-mcp
+  `/desktop/` proxy on the VM instance (bearer + WhoIs).
+  `lr` is host-only (`BAD_TARGET` on vm).
+- `bin/desktop` is `--target vm` pre-set.
+- State is per target (`default@vm.json`); every output object
+  carries `"target"`.
+- Errors: `DESKTOP_UNAVAILABLE` = desktop service/socket down,
+  input NOT delivered, base kept. A lost batch response (502/504/
+  HTML 200) means outcome unknown: the helper polls the batch_id,
+  clears the base, and reports `do_not_resend` — never blind-retry
+  input. Plain-text 401/403 = auth failure, base kept, no poll.
+- Screenshots land in /tmp 0600 with TTL; audit keeps hashes only.
