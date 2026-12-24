@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# HISTORICAL ONLY (U13 deleted the VM-direct client; tag
+# vm-direct-last; legacy Pi installers superseded by the Ansible
+# role): retained for reference, do not run.
 # B3 Pi installer: deskgw release + provisioning + pairing. YIYANG runs sudo.
 # Script-only from agent side; --dry-run prints steps, verifies checksum if given.
 set -euo pipefail

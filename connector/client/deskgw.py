@@ -666,21 +666,62 @@ class Helper:
                                         fresh=fresh, retry=retry)
         return status, _err_doc(raw), dt
 
-    def _learn_api(self, headers=None, doc=None, host_response=False):
+    # Host-dispatch error codes (http_api _host_dispatch): an error
+    # doc carrying one of these plus a reason string positively
+    # identifies a deskgw host response. Anything else without an
+    # api signal -- proxy 502 HTML, 401/429, a bare 500 INTERNAL,
+    # a non-host JSON doc -- proves nothing about the gateway's
+    # api version and must not unlearn api=2.
+    _HOST_ERRORS = frozenset({
+        "BAD_BATCH", "BAD_JSON", "BAD_REGION", "BAD_REQUEST", "BUSY",
+        "EXPECT_FAILED", "HOST_DISABLED", "KILLED", "LEASE_REQUIRED",
+        "NO_ACTIVE_SESSION", "OP_NOT_SENT", "OP_PARTIAL",
+        "OP_REFUSED", "OUTCOME_UNKNOWN", "POLICY_DENIED",
+        "SESSION_LOST", "SESSION_NOT_READY", "SHOT_GONE",
+        "STALE_VIEW", "STOPPED", "UNKNOWN_OP", "WAIT_TIMEOUT"})
+
+    @classmethod
+    def _api1_positive(cls, status, doc=None, headers=None):
+        """True only on a positive api-1 signal: a recognisable
+        host success (status doc shape, batch result shape, or a
+        shot response carrying X-Shot-Id) or a host-dispatch error
+        doc, in each case with no api field/header (checked by
+        the caller). Absence of a header alone is not evidence --
+        intermediaries and auth/rate-limit refusals also lack it."""
+        if status == 200:
+            if headers and headers.get("x-shot-id"):
+                return True
+            if not isinstance(doc, dict):
+                return False
+            if doc.get("state") in ("READY", "CLOSED", "CONNECTING") \
+                    and "lease" in doc and "epoch" in doc:
+                return True  # host-status doc shape
+            return isinstance(doc.get("completed_ops"), int) \
+                and not isinstance(doc.get("completed_ops"), bool) \
+                and "shot_id" in doc  # batch result shape
+        if status in (401, 429, 502, 503, 504) \
+                or not isinstance(doc, dict):
+            return False
+        return doc.get("error") in cls._HOST_ERRORS \
+            and isinstance(doc.get("reason"), str) \
+            and bool(doc["reason"])
+
+    def _learn_api(self, headers=None, doc=None, positive=False):
         """Record gateway api version (status doc or X-Deskgw-Api
         header) so the next batch knows whether the one-request
         JPEG/batch_id flow is available without spending a request
-        to ask -- that would defeat it. Also unlearns: a definitive
-        host response with no api field/header is an api-1 gateway
-        (e.g. after a rollback), so a remembered api=2 must not
-        keep sending batch_id/settle_ms/`of` it will reject."""
+        to ask -- that would defeat it. Unlearns to api=1 only on
+        a positive api-1 signal (see _api1_positive; e.g. after a
+        rollback), so a remembered api=2 must not keep sending
+        batch_id/settle_ms/`of` an api-1 gateway will reject, and
+        a proxy/auth/rate-limit response cannot downgrade it."""
         api = None
         if isinstance(doc, dict) and isinstance(doc.get("api"), int) \
                 and not isinstance(doc.get("api"), bool):
             api = doc["api"]
         elif headers and str(headers.get("x-deskgw-api", "")).isdigit():
             api = int(headers["x-deskgw-api"])
-        elif host_response:
+        elif positive:
             api = 1
         if api is not None and self.state.load().get("api") != api:
             self.state.update(api=api)
@@ -700,7 +741,7 @@ class Helper:
 
     def host_status(self):
         doc, dt = self._json_or_die("GET", "/v1/host/status")
-        self._learn_api(doc=doc, host_response=True)
+        self._learn_api(doc=doc, positive=self._api1_positive(200, doc=doc))
         # Observing a READY session counts as this lease's open
         # (pre-open tracking, U3 review 1).
         if doc.get("state") == "READY" \
@@ -740,7 +781,7 @@ class Helper:
             raise HelperError(doc.get("error", "GATEWAY_ERROR"),
                               http=status)
         if status == 200:
-            self._learn_api(doc=doc, host_response=True)
+            self._learn_api(doc=doc, positive=self._api1_positive(200, doc=doc))
         lease_id = None
         if status == 200 and isinstance(doc.get("lease"), dict):
             lease_id = doc["lease"].get("lease_id")
@@ -800,8 +841,9 @@ class Helper:
                 if status != 409:
                     break
         if status != 200:
-            if status not in (401, 429):
-                self._learn_api(headers=headers, host_response=True)
+            self._learn_api(
+                headers=headers,
+                positive=self._api1_positive(status, doc=_err_doc(raw)))
             raise HelperError(_err_doc(raw).get("error", "GATEWAY_ERROR"),
                               http=status)
         attempts = 1
@@ -826,7 +868,7 @@ class Helper:
         # taking the owner's console. X-Lease-Id costs no extra request;
         # an older gateway without it gets one status fetch as fallback.
         fields = {}
-        self._learn_api(headers=headers, host_response=True)
+        self._learn_api(headers=headers, positive=self._api1_positive(200, headers=headers))
         lease_id = headers.get("x-lease-id") or None
         if lease_id is None:
             try:
@@ -971,14 +1013,20 @@ class Helper:
                                  if k != "error"})
         return result
 
-    def _poll_batch_outcome(self, batch_id, wait_s):
+    def _poll_batch_outcome(self, batch_id, wait_s, deadline=None):
         """Response lost after a batch_id batch: poll the stored
         outcome (bearer-only, no lease) and report it. Never resend.
-        Returns the done outcome dict or None. The deadline bounds
-        every poll request too (U5/U6 review): no BUSY/429 retry
-        loop and a per-request timeout inside the remaining time,
-        so a hung gateway cannot stretch the poll past it."""
-        deadline = time.monotonic() + 65 + wait_s
+        Returns the done outcome dict or None. The deadline is a
+        TOTAL deadline anchored at batch start (t0 + 65 + wait_s,
+        passed in by _batch_v2): the batch request itself may
+        already have consumed 60 + wait_s before the connection
+        dropped, so a fresh 65 + wait_s here would stretch the
+        whole operation to ~125 + 2*wait_s. It bounds every poll
+        request too: no BUSY/429 retry loop and a per-request
+        timeout inside the remaining time, so a hung gateway
+        cannot stretch the poll past it."""
+        if deadline is None:
+            deadline = time.monotonic() + 65 + wait_s
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1029,7 +1077,8 @@ class Helper:
         except HelperError as e:
             if e.error != "CONNECTION_ERROR":
                 raise
-            outcome = self._poll_batch_outcome(batch_id, wait_s)
+            outcome = self._poll_batch_outcome(
+                batch_id, wait_s, deadline=t0 + 65 + wait_s)
             self.state.clear_base()
             if outcome is not None:
                 raise HelperError(
@@ -1044,8 +1093,10 @@ class Helper:
                 do_not_resend=True, batch_id=batch_id,
                 detail="batch outcome unknown; do not resend, base "
                        "cleared, look before acting") from None
-        self._learn_api(headers=bheaders,
-                        host_response=status not in (401, 429))
+        self._learn_api(
+            headers=bheaders,
+            positive=self._api1_positive(
+                status, doc=_err_doc(raw), headers=bheaders))
         if raw.startswith(JPEG_MAGIC) or raw.startswith(PNG_MAGIC):
             # Inline post-shot: JPEG normally, PNG when the gateway
             # JPEG transcode fell back (U5/U6 review).
@@ -1147,8 +1198,10 @@ class Helper:
                 do_not_resend=True,
                 detail="batch outcome unknown; do not resend, base "
                        "cleared, look before acting") from None
-        self._learn_api(headers=bheaders,
-                        host_response=status not in (401, 429))
+        self._learn_api(
+            headers=bheaders,
+            positive=self._api1_positive(status, doc=doc,
+                                         headers=bheaders))
         if status != 200:
             self._batch_http_error(status, doc, bheaders)
         if not isinstance(doc, dict):

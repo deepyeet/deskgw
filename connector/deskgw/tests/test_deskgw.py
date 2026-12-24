@@ -153,6 +153,69 @@ class TestAudit(unittest.TestCase):
             ok, seq, _ = AuditLog.verify(path)
             self.assertTrue(ok); self.assertEqual(seq, 2)
 
+    def test_trailing_blank_lines_truncated_mid_blank_refused(self):
+        # Review low6: blank line(s) at EOF are a truncatable
+        # tail (verify not-ok, open repairs); a blank line in the
+        # middle of the chain is corruption and refuses open.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "audit.jsonl")
+            log = AuditLog(path)
+            log.append("kill_clear", {})
+            durable = open(path, "rb").read()
+            with open(path, "ab") as f:
+                f.write(b"\n  \n")
+            self.assertFalse(AuditLog.verify(path)[0])
+            log2 = AuditLog(path)
+            self.assertEqual(log2.seq, 1)
+            self.assertEqual(open(path, "rb").read(), durable)
+            log2.append("kill_clear", {})
+            self.assertTrue(AuditLog.verify(path)[0])
+            lines = open(path, "rb").read().splitlines(True)
+            with open(path, "wb") as f:
+                f.write(lines[0] + b"\n" + lines[1])
+            self.assertFalse(AuditLog.verify(path)[0])
+            with self.assertRaises(PolicyError):
+                AuditLog(path)
+
+    def test_scan_streams_and_bounds_record_size(self):
+        # Review medium5: _scan streams (no whole-file read) and
+        # an oversize line is corruption, not a torn tail.
+        import unittest.mock as mock
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "audit.jsonl")
+            log = AuditLog(path)
+            for _ in range(5):
+                log.append("kill_clear", {})
+            real_open = open
+
+            class NoWholeRead:
+                def __init__(self, f):
+                    self._f = f
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return self._f.__exit__(*a)
+
+                def readline(self, n=-1):
+                    return self._f.readline(n)
+
+                def read(self, *a):
+                    raise AssertionError("whole-file audit read")
+            with mock.patch("deskgw.core.open",
+                            lambda *a, **k: NoWholeRead(
+                                real_open(*a, **k))):
+                ok, seq, _ = AuditLog.verify(path)
+            self.assertTrue(ok)
+            self.assertEqual(seq, 5)
+            with open(path, "ab") as f:
+                f.write(b"x" * (AuditLog.MAX_RECORD_BYTES + 10)
+                        + b"\n")
+            self.assertFalse(AuditLog.verify(path)[0])
+            with self.assertRaises(PolicyError):
+                AuditLog(path)
+
     def test_symlink_refused_and_mode_tightened(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "audit.jsonl")

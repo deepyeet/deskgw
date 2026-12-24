@@ -30,6 +30,7 @@ type fakePlugin struct {
 	catalog       string
 	token         string
 	huge          bool
+	restoreFail   string // "", "error" (definitive), "drop" (unknown)
 }
 
 func newFakePlugin(t *testing.T) *fakePlugin {
@@ -108,6 +109,24 @@ func (f *fakePlugin) serve(c net.Conn) {
 			f.send(map[string]any{"progressFor": req.ID, "progress": 0.5})
 			result = map[string]any{"revision": strings.Repeat("a", 64), "snapshot_id": "snap1"}
 		case "apply_develop_snapshot":
+			f.mu.Lock()
+			fail := f.restoreFail
+			f.restoreFail = ""
+			if fail == "drop" && f.respConn != nil {
+				// Outcome unknown: connection dies mid-write,
+				// plugin may or may not have applied it.
+				f.respConn.Close()
+				f.respConn = nil
+			}
+			f.mu.Unlock()
+			if fail == "drop" {
+				continue
+			}
+			if fail == "error" {
+				f.send(map[string]any{"id": req.ID,
+					"error": "snapshot refused"})
+				continue
+			}
 			result = map[string]any{"restored": true}
 		case "export_photos":
 			result = map[string]any{"exported": 1}
@@ -395,5 +414,63 @@ func TestOpaqueIDsReceiptLifecycleAndAuthFraming(t *testing.T) {
 	big := []byte(`{"query":"` + strings.Repeat("x", 1<<20) + `"}`)
 	if code, _ := f.post("search", big, "bearer", ""); code != 413 {
 		t.Fatalf("oversize body %d, want 413", code)
+	}
+}
+
+func TestReceiptPutbackOnlyOnDefinitiveFailure(t *testing.T) {
+	// Review medium2: outcome-unknown restore consumes the
+	// receipt (no putback -- it may have applied); a definitive
+	// plugin error puts it back for one retry.
+	f := newFixture(t)
+	now := time.Now().Unix()
+	apply := func(nonce int) string {
+		code, out := f.post("develop-plan",
+			[]byte(`{"photo_id":"123","settings":{"Exposure":0.5}}`),
+			"bearer", "")
+		if code != 200 {
+			t.Fatalf("plan %d %v", code, out)
+		}
+		body := []byte(fmt.Sprintf(`{"plan_id":%q}`, out["plan_id"]))
+		g := f.grant("develop-apply", body,
+			fmt.Sprintf("%032x", nonce), now, now+60)
+		code, out = f.post("develop-apply", body, "bearer", g)
+		if code != 200 {
+			t.Fatalf("apply %d %v", code, out)
+		}
+		rid, _ := out["receipt_id"].(string)
+		if rid == "" {
+			t.Fatalf("no receipt %v", out)
+		}
+		return rid
+	}
+	restore := func(rid string, nonce int) int {
+		body := []byte(fmt.Sprintf(`{"receipt_id":%q}`, rid))
+		g := f.grant("restore", body,
+			fmt.Sprintf("%032x", nonce), now, now+60)
+		code, _ := f.post("restore", body, "bearer", g)
+		return code
+	}
+	// Definitive plugin error: receipt put back, retry succeeds.
+	rid := apply(0x400)
+	f.fake.mu.Lock()
+	f.fake.restoreFail = "error"
+	f.fake.mu.Unlock()
+	if code := restore(rid, 0x401); code != 502 {
+		t.Fatalf("definitive restore failure %d, want 502", code)
+	}
+	if code := restore(rid, 0x402); code != 200 {
+		t.Fatalf("restore retry after definitive failure %d", code)
+	}
+	// Outcome unknown: 504 and receipt consumed, retry is 404.
+	rid = apply(0x403)
+	f.fake.mu.Lock()
+	f.fake.restoreFail = "drop"
+	f.fake.mu.Unlock()
+	if code := restore(rid, 0x404); code != 504 {
+		t.Fatalf("unknown restore %d, want 504", code)
+	}
+	if code := restore(rid, 0x405); code != 404 {
+		t.Fatalf("restore after outcome-unknown %d, want 404 "+
+			"(consumed, no putback)", code)
 	}
 }

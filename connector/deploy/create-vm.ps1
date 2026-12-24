@@ -1,3 +1,6 @@
+# HISTORICAL ONLY (U13 deleted the VM-direct client; tag
+# vm-direct-last; legacy Pi installers superseded by the Ansible
+# role): retained for reference, do not run.
 <#
 .SYNOPSIS A2: create muse-owned Hyper-V dev VM (DESIGN3 Track A, dev spec).
 Run elevated on juju-pc by Yiyang only. -DryRun prints plan, changes nothing.

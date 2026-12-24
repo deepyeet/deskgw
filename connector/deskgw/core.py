@@ -90,8 +90,10 @@ class AuditLog:
     refuses further appends rather than compounding a torn chain.
     On open, a torn final record (crash mid-append: invalid bytes
     with no trailing newline, never acknowledged to a caller) is
-    truncated and fsynced; a complete-but-invalid line is tamper or
-    corruption and refuses to open. A hash-valid final record
+    truncated and fsynced, as are blank line(s) at EOF; a
+    complete-but-invalid line (including a mid-chain blank line)
+    is tamper or corruption and refuses to open. The chain scan
+    streams line by line with a bounded record size. A hash-valid final record
     missing only its newline is kept and repaired. Symlink or
     non-regular audit paths are refused; mode is tightened to 0600.
     """
@@ -225,27 +227,56 @@ class AuditLog:
         finally:
             os.close(fd)
 
+    # A legit audit record is well under this (allowlisted fields,
+    # reason capped at 200 chars); a longer line is corruption,
+    # and bounding it keeps the streaming scan's memory bounded.
+    MAX_RECORD_BYTES = 65536
+
     @staticmethod
     def _scan(path):
-        """(ok, seq, prev, valid_len, needs_newline). ok=False only
-        for a complete-but-invalid line; a torn final segment (no
-        trailing newline) ends the valid prefix at valid_len."""
-        with open(path, "rb") as f:
-            data = f.read()
+        """(ok, seq, prev, valid_len, needs_newline), streaming
+        line by line -- the audit file grows for the life of the
+        deployment and must never be read whole into memory on
+        open/verify. ok=False only for a complete-but-invalid
+        line; a torn final segment (no trailing newline) ends the
+        valid prefix at valid_len. Blank lines are invalid in the
+        middle of the chain, but blank line(s) at EOF (an editor
+        or a stray append) are treated like a torn tail: the
+        valid prefix ends before them, verify reports not-ok, and
+        open truncates them instead of refusing to start."""
         seq, prev, offset = 0, "0" * 64, 0
-        while offset < len(data):
-            nl = data.find(b"\n", offset)
-            complete = nl != -1
-            segment = data[offset:nl] if complete else data[offset:]
-            rec = AuditLog._valid_record(segment, seq, prev)
-            if rec is None:
-                if complete:
+        blank_start = None  # offset of trailing blank line(s)
+        with open(path, "rb") as f:
+            while True:
+                line = f.readline(AuditLog.MAX_RECORD_BYTES + 2)
+                if not line:
+                    break
+                complete = line.endswith(b"\n")
+                segment = line[:-1] if complete else line
+                if len(segment) > AuditLog.MAX_RECORD_BYTES:
                     return False, seq, prev, offset, False
-                return True, seq, prev, offset, False  # torn tail
-            seq, prev = rec["seq"], rec["hash"]
-            if not complete:
-                return True, seq, prev, len(data), True
-            offset = nl + 1
+                if not segment.strip():
+                    # Blank/whitespace-only: remember where the
+                    # trailing run starts; a later record makes
+                    # it a mid-chain blank line (invalid), EOF
+                    # makes it a truncatable tail.
+                    if blank_start is None:
+                        blank_start = offset
+                    offset += len(line)
+                    continue
+                if blank_start is not None:
+                    return False, seq, prev, blank_start, False
+                rec = AuditLog._valid_record(segment, seq, prev)
+                if rec is None:
+                    if complete:
+                        return False, seq, prev, offset, False
+                    return True, seq, prev, offset, False  # torn
+                seq, prev = rec["seq"], rec["hash"]
+                offset += len(line)
+                if not complete:
+                    return True, seq, prev, offset, True
+        if blank_start is not None:
+            return True, seq, prev, blank_start, False
         return True, seq, prev, offset, False
 
     @staticmethod

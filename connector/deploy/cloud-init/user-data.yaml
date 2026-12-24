@@ -1,4 +1,5 @@
 #cloud-config
+# HISTORICAL ONLY: Track A VM deleted in U13 (tag vm-direct-last); do not use.
 # A2 muse dev VM. Placeholders substituted by create-vm.ps1 into seed; never commit filled copy.
 hostname: muse-vm
 users:

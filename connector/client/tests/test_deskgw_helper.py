@@ -845,6 +845,57 @@ class U6OneRequestTest(unittest.TestCase):
         self.assertEqual(len(self.gw.requests) - before, 2)
         self.assertNotIn("batch_id", self.gw.last_batch_body)
 
+    def test_api_unlearn_needs_positive_signal(self):
+        # Review medium1: absence of the api header is not evidence.
+        # Proxy 502 HTML, 401, 429, bare 500 INTERNAL and non-host
+        # JSON must not downgrade a remembered api=2; only a
+        # recognisable host response (status/batch/shot success or
+        # a host-dispatch error doc with reason) unlearns.
+        self.look()
+        self.assertEqual(self.helper.state.load()["api"], 2)
+        for status, doc in ((502, {"error": "NON_JSON"}),
+                            (401, {"error": "UNAUTHORIZED"}),
+                            (429, {"error": "RATE_LIMITED"}),
+                            (500, {"error": "INTERNAL"}),
+                            (200, {"ok": True}),
+                            (409, {"error": "SESSION_NOT_READY"})):
+            self.helper._learn_api(
+                headers={}, positive=self.helper._api1_positive(
+                    status, doc=doc))
+            self.assertEqual(self.helper.state.load()["api"], 2,
+                             (status, doc))
+        # Positive signals do unlearn.
+        for status, doc, headers in (
+                (200, {"state": "READY", "lease": None, "epoch": 1},
+                 {}),
+                (200, {"completed_ops": 1, "shot_id": "s_host_x"}, {}),
+                (200, None, {"x-shot-id": "s_host_x"}),
+                (400, {"error": "BAD_BATCH", "reason": "UNKNOWN"}, {})):
+            self.helper.state.update(api=2)
+            self.helper._learn_api(
+                headers=headers, doc=doc,
+                positive=self.helper._api1_positive(
+                    status, doc=doc, headers=headers))
+            self.assertEqual(self.helper.state.load()["api"], 1,
+                             (status, doc))
+
+    def test_api_not_unlearned_by_proxy_screenshot_error(self):
+        # End to end: a 502 from an intermediary on screenshot
+        # surfaces the error but keeps api=2 for the next batch.
+        self.look()
+        self.assertEqual(self.helper.state.load()["api"], 2)
+        orig = self.gw.__call__
+
+        def proxy502(method, path, body=None, timeout=60,
+                     headers=None, fresh=False):
+            if path == "/v1/host/screenshot":
+                return 502, {}, b"<html>bad gateway</html>", 0.001
+            return orig(method, path, body, timeout, headers, fresh)
+        self.helper.transport = proxy502
+        with self.assertRaises(HelperError):
+            self.helper.screenshot(auto_open=False)
+        self.assertEqual(self.helper.state.load()["api"], 2)
+
     def test_png_inline_post_shot_accepted(self):
         # Gateway JPEG transcode fell back to PNG inline with the
         # result header: helper chains it as the base.
@@ -884,6 +935,29 @@ class U6OneRequestTest(unittest.TestCase):
             deskgw.time.monotonic = orig_monotonic
         self.assertEqual(len(seen), 1)
         self.assertLessEqual(seen[0], 5.0)
+
+    def test_poll_total_deadline_anchored_at_batch_start(self):
+        # Review medium4: poll deadline is total (batch start +
+        # 65 + wait), not a fresh 65+wait after the batch request
+        # already consumed up to 60+wait. A deadline already past
+        # polls zero times; a near deadline caps the request
+        # timeout inside the remaining total.
+        seen = []
+
+        def hung(method, path, body=None, timeout=60, headers=None,
+                 fresh=False):
+            seen.append(timeout)
+            raise TransportError("TimeoutError")
+        helper = Helper(transport=hung, state=self.helper.state,
+                        sleep=deskgw.time.sleep)
+        now = deskgw.time.monotonic()
+        self.assertIsNone(helper._poll_batch_outcome(
+            "a" * 32, 0, deadline=now - 1))
+        self.assertEqual(seen, [])
+        self.assertIsNone(helper._poll_batch_outcome(
+            "a" * 32, 0, deadline=now + 0.2))
+        self.assertEqual(len(seen), 1)
+        self.assertLessEqual(seen[0], 0.2)
 
     def test_transport_repeats_only_safe_requests(self):
         transport = deskgw.HttpTransport()

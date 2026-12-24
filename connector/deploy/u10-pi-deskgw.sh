@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# HISTORICAL ONLY (U13 deleted the VM-direct client; tag
+# vm-direct-last; legacy Pi installers superseded by the Ansible
+# role): retained for reference, do not run.
 # U10 v3: Pi deskgw provisioning (Lightroom gateway only; host RDP deferred, VM direct). YIYANG runs as root on Pi after review. Agent must NOT run this.
 set -euo pipefail
 DRY_RUN=0; VERSION=""; MIN_FREE_GB=2

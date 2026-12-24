@@ -15,7 +15,6 @@ from .ed25519 import Ed25519Signer
 from .host import HostConfig, HostService
 from .http_api import LrApi, RelayClient, make_server
 from .owner_http import OwnerApi, OwnerConfig, OwnerService
-from .webauthn import cryptography_available
 from .provision import merge_host_rdp, provision
 from .selfcheck import run_selfcheck
 
@@ -142,12 +141,10 @@ def main(argv=None):
         try:
             owner_cfg = OwnerConfig.from_dict(cfg.get("owner"))
             if owner_cfg.enabled:
+                # Raises PolicyError if python3-cryptography is
+                # missing: ES256 fail-closed, owner page off,
+                # refusal audited below, agent/lr stay up.
                 owner = OwnerService(gw, owner_cfg)
-                if not cryptography_available():
-                    print("deskgw owner: python3-cryptography "
-                          "missing; pure-Python ES256 verify "
-                          "fallback in use", file=sys.stderr,
-                          flush=True)
         except PolicyError as e:
             gw.audit.append("host_config_refused",
                             {"reason": str(e)[:200]})

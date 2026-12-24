@@ -19,6 +19,7 @@ from deskgw.ctl import CtlServer
 from deskgw.http_api import LrApi, RateLimiter
 from deskgw.owner_http import OwnerApi, OwnerConfig, OwnerService
 from deskgw.tests.test_host import AUTH, HASH, arm_open, make
+from deskgw import webauthn
 from deskgw.webauthn import b64url_encode
 
 ORIGIN = "https://phone.tail123.ts.net:8444"
@@ -166,6 +167,10 @@ class FakeAuthenticator:
                     "signature": b64url_encode(signature)}}
 
 
+@unittest.skipUnless(
+    webauthn.cryptography_available(),
+    "owner page fail-closed without python3-cryptography; "
+    "run owner suite in a cryptography venv")
 class OwnerFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir="/tmp")
@@ -620,3 +625,39 @@ class TestStopRaces(OwnerFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCryptographyFailClosed(unittest.TestCase):
+    """ES256 fail-closed: missing cryptography = owner page off,
+    no pure-Python fallback verify."""
+
+    def test_missing_cryptography_refuses_owner_service(self):
+        import unittest.mock as mock
+        gw, _svc, _adapters, clock = make()
+        cfg = OwnerConfig(enabled=True, origin=ORIGIN, rp_id=RP_ID,
+                          credential_file="/tmp/deskgw-owner-x.json")
+        with mock.patch("deskgw.owner_http.cryptography_available",
+                        return_value=False):
+            with self.assertRaises(PolicyError):
+                OwnerService(gw, cfg, clock=clock)
+        self.assertIsNone(getattr(gw, "owner", None))
+
+    def test_verify_es256_raises_without_cryptography(self):
+        import builtins
+        import unittest.mock as mock
+        auth = FakeAuthenticator()
+        x = auth.x.to_bytes(32, "big")
+        y = auth.y.to_bytes(32, "big")
+        # A structurally valid DER signature (r=s=1): range/point
+        # checks pass, then the missing library must fail closed.
+        sig = b"\x30\x06\x02\x01\x01\x02\x01\x01"
+        real_import = builtins.__import__
+
+        def no_crypto(name, *a, **k):
+            if name.startswith("cryptography"):
+                raise ImportError("blocked for test")
+            return real_import(name, *a, **k)
+        with mock.patch("builtins.__import__", no_crypto):
+            self.assertFalse(webauthn.cryptography_available())
+            with self.assertRaises(webauthn.WebAuthnError):
+                webauthn.verify_es256(x, y, sig, b"data")

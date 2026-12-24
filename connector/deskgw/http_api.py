@@ -24,7 +24,9 @@ import ipaddress
 import json
 import math
 import re
+import sys
 import threading
+import traceback
 import time
 import urllib.error
 import urllib.parse
@@ -583,15 +585,21 @@ def make_server(api, host, port):
             framing_error = False
             if self.headers.get("Transfer-Encoding") is not None:
                 framing_error = True
-            elif len(set(lengths)) > 1:
+            elif len(lengths) > 1:
+                # Duplicate Content-Length is a framing error even
+                # when the values agree: other parsers (proxy,
+                # tailscale serve) may pick a different one.
                 framing_error = True
             elif lengths:
-                try:
+                # Strict CL: canonical decimal only. int() would
+                # also accept "+5", " 5 ", "5_0" and huge digit
+                # strings -- parser differentials are smuggling
+                # surface, so anything but 0|[1-9][0-9]{0,9} is
+                # BAD_FRAMING + close.
+                if not re.fullmatch(r"0|[1-9][0-9]{0,9}", lengths[0]):
+                    framing_error = True
+                else:
                     length = int(lengths[0])
-                except ValueError:
-                    framing_error = True
-                if length < 0:
-                    framing_error = True
             if framing_error:
                 close = True
                 code, ctype, data, extra = (
@@ -608,9 +616,22 @@ def make_server(api, host, port):
                         method, self.path.split("?")[0],
                         dict(self.headers), body,
                         peer=self.client_address[0])
-                except Exception:
+                except Exception as e:
                     # A handler fault must still frame a response;
-                    # connection state is unknown afterwards.
+                    # connection state is unknown afterwards. Log
+                    # it (method, path without query, exception
+                    # type, frames) so a silent 500 is diagnosable
+                    # from the journal -- but never the exception
+                    # message or locals, which could carry typed
+                    # text, paths or secrets.
+                    frames = " <- ".join(
+                        f"{fr.filename}:{fr.lineno}:{fr.name}"
+                        for fr in traceback.extract_tb(
+                            e.__traceback__))
+                    print(f"deskgw handler fault: {method} "
+                          f"{self.path.split('?')[0]} "
+                          f"{type(e).__name__} {frames}",
+                          file=sys.stderr, flush=True)
                     close = True
                     code, ctype, data, extra = (
                         500, "application/json",

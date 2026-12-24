@@ -1,6 +1,12 @@
-# Deploy scripts (v3, script only, not run)
+# Deploy scripts
 
-## Track A VM (muse-owned, direct, no deskgw/lease/human loop)
+Live path: Track B (Pi deskgw via Ansible role) + B3 installers
+below. Track A VM material is HISTORICAL ONLY: the VM-direct
+client was deleted in U13 (last state tagged `vm-direct-last`);
+do not run create-vm.ps1 / u7-vm-setup.sh / cloud-init to revive
+it without a fresh owner decision.
+
+## Track A VM (HISTORICAL, do not run)
 Yiyang sitting 1, elevated PowerShell: `.\create-vm.ps1 -DryRun` review, then
 `.\create-vm.ps1 -SshPubKey '<key>'`, paste one-time tailnet key. Prechecks
 (qemu-img, Hyper-V, Default Switch, disk, VM absent) run before changes;
@@ -21,8 +27,8 @@ deskgw user, hardened unit, nftables muse/muse2 egress drop to relay 58790 only,
 disk gate, pinned release SHA256. Bearer to vault, verify isolation, reboot no-lease.
 
 ## Acceptance
-VM: (VM-direct client deleted in U13, tag `vm-direct-last`) 3389 not
-tailnet-reachable, reboot recovers, no Yiyang step after script.
+VM (historical): (VM-direct client deleted in U13, tag
+`vm-direct-last`) 3389 not tailnet-reachable, reboot recovers.
 Pi: muse cannot read state/socket/creds or reach 58790; reboot restores no lr-write lease.
 
 ## B3 installers + pairing (script-only, dry-run first)

@@ -78,9 +78,12 @@ that compared now with now and silently disabled the stale check.
   `outcome_unknown: false`) — it never resends. A repeated `batch_id`
   gateway-side is `409 DUPLICATE_BATCH` and never runs again. On an
   api-1 gateway the U3 flow (batch + post-shot fetch, 2 requests) is
-  used unchanged. A definitive host response with no api field/header
-  unlearns a remembered api=2 (gateway rollback), so the helper stops
-  sending `batch_id`/`settle_ms`/`of` an api-1 gateway rejects. If the
+  used unchanged. Only a positive api-1 signal (recognisable host
+  status/batch/shot success, or a host-dispatch error doc) with no api
+  field/header unlearns a remembered api=2 (gateway rollback), so the
+  helper stops sending `batch_id`/`settle_ms`/`of` an api-1 gateway
+  rejects; proxy/auth/rate-limit responses never downgrade it. The
+  outcome poll shares one total deadline anchored at batch start. If the
   gateway JPEG transcode fails it serves the audited PNG instead
   (screenshot and inline batch post-shot); `format` reports which. The transport reuses one `http.client` connection
   per process; `bench --keepalive` measures reused vs fresh status

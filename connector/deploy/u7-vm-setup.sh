@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# HISTORICAL ONLY (U13 deleted the VM-direct client; tag
+# vm-direct-last; legacy Pi installers superseded by the Ansible
+# role): retained for reference, do not run.
 # U7: Ubuntu dev VM setup — xrdp + XFCE + firewall. Run INSIDE the VM as root (Yiyang/agent with sudo in VM only).
 # Dev VM default spec (create VM first, Hyper-V): 8 vCPU, dynamic RAM 8-20GB, 200GB VHDX, nested virt ON, no shared folders/clipboard.
 set -euo pipefail

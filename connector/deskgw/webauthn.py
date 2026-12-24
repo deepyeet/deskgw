@@ -6,12 +6,12 @@ exact challenge, exact origin, crossOrigin not true, RP id hash,
 user-presence AND user-verification flags, credential id match,
 COSE key is EC2/P-256/ES256 with an on-curve point, and the
 ECDSA-SHA256 signature over authData || SHA256(clientDataJSON)
-verified with python3-cryptography when available (the Pi
-deployment installs it; see ansible apt list). A pure-Python
-P-256 verify is the fallback where cryptography is absent
-(public-key verification only; r/s range and on-curve checks are
-identical), so the test suite exercises the same rules on the
-Muse VM, which has no cryptography package.
+verified with python3-cryptography only (the Pi deployment
+installs it; see ansible apt list). There is no pure-Python
+fallback: if cryptography is missing, verification fails
+closed and the owner page stays off (OwnerService refuses to
+construct enabled, __main__ audits the refusal) rather than
+arming a lease on a hand-rolled ECDSA verify.
 
 CBOR decoding is a strict subset: definite lengths only, no
 duplicate map keys, no trailing bytes, bounded sizes/depth.
@@ -28,8 +28,6 @@ from dataclasses import dataclass
 _P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
 _A = _P - 3
 _B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
-_GX = 0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296
-_GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
 _N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 
 MAX_CLIENT_DATA = 8192
@@ -322,57 +320,23 @@ def _parse_der_signature(sig):
     return r, s
 
 
-def _ec_add(p1, p2):
-    if p1 is None:
-        return p2
-    if p2 is None:
-        return p1
-    x1, y1 = p1
-    x2, y2 = p2
-    if x1 == x2 and (y1 + y2) % _P == 0:
-        return None
-    if p1 == p2:
-        slope = (3 * x1 * x1 + _A) * pow(2 * y1, -1, _P) % _P
-    else:
-        slope = (y2 - y1) * pow(x2 - x1, -1, _P) % _P
-    x3 = (slope * slope - x1 - x2) % _P
-    return x3, (slope * (x1 - x3) - y1) % _P
-
-
-def _ec_mul(k, point):
-    result = None
-    addend = point
-    while k:
-        if k & 1:
-            result = _ec_add(result, addend)
-        addend = _ec_add(addend, addend)
-        k >>= 1
-    return result
-
-
-def _verify_es256_pure(x_bytes, y_bytes, signature, data):
-    r, s = _parse_der_signature(signature)
-    x, y = _check_point(x_bytes, y_bytes)
-    z = int.from_bytes(hashlib.sha256(data).digest(), "big")
-    w = pow(s, -1, _N)
-    point = _ec_add(_ec_mul(z * w % _N, (_GX, _GY)),
-                    _ec_mul(r * w % _N, (x, y)))
-    if point is None or point[0] % _N != r:
-        raise WebAuthnError("signature verification failed")
-
-
 def cryptography_available():
+    """True only if the exact ES256 verify path imports; a
+    partial/broken cryptography install is missing, fail-closed."""
     try:
-        import cryptography  # noqa: F401
+        from cryptography.hazmat.primitives import hashes  # noqa: F401
+        from cryptography.hazmat.primitives.asymmetric import ec  # noqa: F401
+        from cryptography.hazmat.primitives.asymmetric.utils import (  # noqa: F401
+            Prehashed)
         return True
-    except ImportError:
+    except Exception:
         return False
 
 
 def verify_es256(x_bytes, y_bytes, signature, data):
-    """ES256 verify via python3-cryptography when present (the
-    deployed Pi), pure-Python P-256 otherwise. Both paths check
-    the point and signature ranges first."""
+    """ES256 verify via python3-cryptography only, fail-closed:
+    if it is missing/broken this raises, never a fallback. The
+    point and signature ranges are checked first either way."""
     _check_point(x_bytes, y_bytes)
     _parse_der_signature(signature)
     try:
@@ -381,9 +345,10 @@ def verify_es256(x_bytes, y_bytes, signature, data):
         from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.hazmat.primitives.asymmetric.utils import (
             Prehashed)
-    except ImportError:
-        _verify_es256_pure(x_bytes, y_bytes, signature, data)
-        return
+    except Exception:
+        raise WebAuthnError(
+            "cryptography unavailable; ES256 verification "
+            "fail-closed") from None
     public = ec.EllipticCurvePublicNumbers(
         int.from_bytes(x_bytes, "big"),
         int.from_bytes(y_bytes, "big"), ec.SECP256R1()).public_key()

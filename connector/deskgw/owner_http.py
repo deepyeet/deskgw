@@ -41,8 +41,8 @@ from pathlib import Path
 from .core import PolicyError
 from .host import HostError
 from .webauthn import (Credential, WebAuthnError, b64url_decode,
-                       b64url_encode, verify_assertion,
-                       verify_registration)
+                       b64url_encode, cryptography_available,
+                       verify_assertion, verify_registration)
 
 OWNER_PORT = 58792
 ENROLL_CODE_TTL_S = 600
@@ -115,6 +115,13 @@ class OwnerService:
     (public key only, 0600 file, atomic replace)."""
 
     def __init__(self, gateway, config, clock=time.time):
+        if config.enabled and not cryptography_available():
+            # ES256 fail-closed: no pure-Python fallback, so the
+            # owner page stays off entirely (no enroll, no login,
+            # no arm) until python3-cryptography is installed.
+            raise PolicyError(
+                "owner page disabled: python3-cryptography "
+                "missing (ES256 fail-closed)")
         self.gw = gateway
         self.cfg = config
         self.clock = clock

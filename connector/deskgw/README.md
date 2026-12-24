@@ -74,8 +74,10 @@ CSRF) covers live view + STOP; every arm additionally needs a fresh
 passkey assertion over a server-side challenge bound to the exact
 mode/minutes/reason, so a stolen page session alone can never arm.
 `deskgwctl pending` shows the pending request. ES256 verification
-uses python3-cryptography when installed (role installs it) with a
-pure-Python public-key fallback.
+requires python3-cryptography (role installs it); if it is missing
+the owner page stays off (fail-closed, refusal audited) -- there is
+no pure-Python fallback. Owner tests likewise need cryptography
+installed (venv) and skip without it.
 Arm/stop (owner, ctl socket):
 ```
 sudo -u deskgw /opt/deskgw/current/bin/deskgwctl arm host --minutes 30

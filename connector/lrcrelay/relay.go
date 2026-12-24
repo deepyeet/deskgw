@@ -357,9 +357,12 @@ func (r *relay) dispatch(ctx context.Context, op string, in, info map[string]any
 	case "restore":
 		rid, _ := in["receipt_id"].(string)
 		// Claim atomically (U12): a receipt restores once, and two
-		// concurrent restores cannot both apply the snapshot. On
-		// plugin failure the receipt is put back for a retry; on
-		// success it stays consumed.
+		// concurrent restores cannot both apply the snapshot. On a
+		// definitive plugin failure the receipt is put back for a
+		// retry; on success it stays consumed; on outcome-unknown
+		// it also stays consumed -- the restore may already have
+		// applied, and putting it back would invite a second
+		// apply of the same snapshot.
 		r.mu.Lock()
 		r.pruneLocked()
 		rec, ok := r.receipts[rid]
@@ -381,6 +384,11 @@ func (r *relay) dispatch(ctx context.Context, op string, in, info map[string]any
 		snap := rec.snapshot
 		raw, err := r.plugin.call(ctx, "apply_develop_snapshot", map[string]any{"snapshot_id": snap}, 120*time.Second, true)
 		if err != nil {
+			if errors.Is(err, errOutcomeUnknown) {
+				// No putback: outcome unknown means the snapshot
+				// may have been applied; the receipt is consumed.
+				return nil, 504, "OUTCOME_UNKNOWN"
+			}
 			r.mu.Lock()
 			if r.now().Before(rec.expires) {
 				if _, taken := r.receipts[rid]; !taken {
@@ -388,9 +396,6 @@ func (r *relay) dispatch(ctx context.Context, op string, in, info map[string]any
 				}
 			}
 			r.mu.Unlock()
-			if errors.Is(err, errOutcomeUnknown) {
-				return nil, 504, "OUTCOME_UNKNOWN"
-			}
 		}
 		return rawJSON(raw, err)
 	case "export":

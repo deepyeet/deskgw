@@ -216,9 +216,11 @@ class TestKeepaliveFraming(unittest.TestCase):
     """U5/U6 review: unread/oversize/chunked bodies must close the
     connection, never desync the next request on a reused socket."""
 
-    def _server(self):
+    def _server(self, api_obj=None):
         import threading
         _gw, a = api()
+        if api_obj is not None:
+            a = api_obj
         # Ephemeral port: make_server requires an explicit port, so
         # find a free one first.
         import socket as _s
@@ -281,7 +283,23 @@ class TestKeepaliveFraming(unittest.TestCase):
                     b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
                     b"Content-Length: nope\r\n\r\n",
                     b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
-                    b"Content-Length: -1\r\n\r\n"):
+                    b"Content-Length: -1\r\n\r\n",
+                    # Strict CL (review low): duplicate even when
+                    # identical, sign, underscore, leading zeros,
+                    # comma-joined and internal space all refuse.
+                    b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: 2\r\nContent-Length: 2\r\n"
+                    b"\r\n{}",
+                    b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: +2\r\n\r\n{}",
+                    b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: 0_2\r\n\r\n{}",
+                    b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: 002\r\n\r\n{}",
+                    b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: 2, 2\r\n\r\n{}",
+                    b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: 2 2\r\n\r\n{}"):
             with socket.create_connection(("127.0.0.1", port),
                                           timeout=5) as s:
                 f = s.makefile("rb")
@@ -289,3 +307,33 @@ class TestKeepaliveFraming(unittest.TestCase):
                 status, headers, _body = self._read_response(f)
                 self.assertIn(" 400 ", status)
                 self.assertEqual(headers.get("connection"), "close")
+
+    def test_handler_fault_logged_without_message(self):
+        # Review medium3: a handler fault frames 500+close AND
+        # logs method/path/type/frames to stderr, never the
+        # exception message (could carry typed text/secrets).
+        import contextlib
+        import io
+        import socket
+
+        class Boom:
+            def handle(self, method, path, headers, body=b"",
+                       peer="unknown"):
+                raise RuntimeError("typed-secret-text")
+        port = self._server(api_obj=Boom())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with socket.create_connection(("127.0.0.1", port),
+                                          timeout=5) as s:
+                f = s.makefile("rb")
+                s.sendall(b"GET /v1/host/status?x=secret HTTP/1.1\r\n"
+                          b"Host: x\r\n\r\n")
+                status, headers, body = self._read_response(f)
+        self.assertIn(" 500 ", status)
+        self.assertEqual(headers.get("connection"), "close")
+        self.assertEqual(json.loads(body), {"error": "INTERNAL"})
+        log = err.getvalue()
+        self.assertIn("handler fault: GET /v1/host/status "
+                      "RuntimeError", log)
+        self.assertNotIn("typed-secret-text", log)
+        self.assertNotIn("x=secret", log)
