@@ -41,7 +41,13 @@ BATCH_OUTCOME_MAX = 16
 BATCH_OUTCOME_TTL_S = 600
 DEFAULT_SETTLE_MS = 800
 STALE_PATCH = 64
-STALE_FRACTION = 0.05
+STALE_FRACTION = 0.05        # patch at the first coordinate target
+# Full-frame check (key/type before any coordinate op, or none): 1%
+# (U4 review). 5% of 1600x1000 is a whole dialog; text must not go
+# into a window that changed that much. The patch keeps 5%: a caret
+# or clock inside 64x64 is a larger fraction of a small patch.
+STALE_FULL_FRACTION = 0.01
+WAIT_PACE_MS = 150.0         # min interval between wait polls (U4 review)
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -1157,15 +1163,36 @@ class HostService:
                     "op_ms": ctx.get("op_ms", [])})
 
     def _stale_check(self, doc, sess, gen=None, adapter=None):
-        """Stale-view guard (U4 rules): equal frame numbers pass with
-        no diff. Otherwise check the 64x64 patch at the first op with
-        coordinates, AND the full frame if any key/type comes before
-        it or there is no such op (probe 4: text into an unchecked
+        """Stale-view guard (U4 rules): the region guard runs first --
+        a target outside a region base is STALE even on the same
+        daemon frame (U4 review: the equal-frame shortcut used to
+        return before the guard, so an unseen target passed).
+        Equal frame numbers then pass with no diff. Otherwise check
+        the 64x64 patch at the first coordinate op, AND the full
+        frame (1% threshold) if any key/type comes before it or
+        there is no such op (probe 4: text into an unchecked
         window). A region base compares against the same region, with
         the patch shrunk to fit it (probes 5b/5c)."""
         base = self.cache.get(doc["base_shot"])
         if base is None or base.epoch != sess["epoch"]:
             raise HostError(409, "STALE_VIEW", "base_shot missing/expired/old epoch")
+        ops = doc["ops"]
+        coord_index = next((i for i, op in enumerate(ops)
+                            if op["op"] in ("move", "click", "drag",
+                                            "scroll")), None)
+        target = None
+        if coord_index is not None:
+            first = ops[coord_index]
+            target = (first["x"], first["y"])
+            points = [target]
+            if first["op"] == "drag":
+                points.append((first["x2"], first["y2"]))
+            if base.region is not None:
+                rx, ry, rw, rh = base.region
+                if any(not (rx <= px < rx + rw and ry <= py < ry + rh)
+                       for px, py in points):
+                    raise HostError(409, "STALE_VIEW",
+                                    "target outside base_shot region")
         fresh = self._current_frame(adapter, gen, sess["epoch"])
         if base.frame_number is not None \
                 and fresh.number == base.frame_number:
@@ -1178,35 +1205,28 @@ class HostService:
                             reason=reason_for_error(e)) from None
         base_frame = Frame(base.frame_number, base.epoch, base.data,
                            base.sha256)
-        ops = doc["ops"]
-        coord_index = next((i for i, op in enumerate(ops)
-                            if "x" in op and "y" in op), None)
-        target = None
-        if coord_index is not None:
-            target = (ops[coord_index]["x"], ops[coord_index]["y"])
         full_needed = coord_index is None or any(
             op["op"] in ("key", "type") for op in ops[:coord_index])
-        checks = []  # (label, box_base, box_fresh)
+        checks = []  # (label, box_base, box_fresh, threshold)
         if full_needed:
             if base.region is None:
-                checks.append(("full frame", None, None))
+                checks.append(("full frame", None, None,
+                               STALE_FULL_FRACTION))
             else:
                 rx, ry, rw, rh = base.region
                 checks.append(("full frame", (0, 0, rw, rh),
-                               (rx, ry, rx + rw, ry + rh)))
+                               (rx, ry, rx + rw, ry + rh),
+                               STALE_FULL_FRACTION))
         if target is not None:
             if base.region is not None:
                 rx, ry, rw, rh = base.region
-                if not (rx <= target[0] < rx + rw
-                        and ry <= target[1] < ry + rh):
-                    raise HostError(409, "STALE_VIEW",
-                                    "target outside base_shot region")
                 size = min(STALE_PATCH, rw, rh)
                 x0 = min(max(rx, target[0] - size // 2), rx + rw - size)
                 y0 = min(max(ry, target[1] - size // 2), ry + rh - size)
                 checks.append(("patch", (x0 - rx, y0 - ry,
                                          x0 - rx + size, y0 - ry + size),
-                               (x0, y0, x0 + size, y0 + size)))
+                               (x0, y0, x0 + size, y0 + size),
+                               STALE_FRACTION))
             else:
                 size = min(STALE_PATCH, self.cfg.width, self.cfg.height)
                 x0 = min(max(0, target[0] - size // 2),
@@ -1214,13 +1234,13 @@ class HostService:
                 y0 = min(max(0, target[1] - size // 2),
                          self.cfg.height - size)
                 box = (x0, y0, x0 + size, y0 + size)
-                checks.append(("patch", box, box))
+                checks.append(("patch", box, box, STALE_FRACTION))
         try:
             with self._timed("decode"):
-                for label, box_base, box_fresh in checks:
+                for label, box_base, box_fresh, threshold in checks:
                     frac = base_frame.diff_fraction(
                         fresh, box_self=box_base, box_other=box_fresh)
-                    if frac > STALE_FRACTION:
+                    if frac > threshold:
                         raise HostError(
                             409, "STALE_VIEW",
                             f"{label} changed {frac:.1%} since base_shot")
@@ -1331,13 +1351,27 @@ class HostService:
                     adapter.sent = False
                 except Exception:
                     pass
-            if op["op"] in ("move", "click", "drag", "scroll",
-                            "type", "key"):
-                # wait_change's reference: frame held before this input.
-                self._last_input_frame = self.frames.peek()
             op_started = time.monotonic()
             attempted = True
             try:
+                if op["op"] in ("move", "click", "drag", "scroll",
+                                "type", "key") and next(
+                        (later["op"] for later in doc["ops"][index + 1:]
+                         if later["op"] in ("wait_change", "move",
+                                            "click", "drag", "scroll",
+                                            "type", "key")),
+                        None) == "wait_change":
+                    # wait_change's reference (U4 review): refresh to
+                    # the frame current before THIS input -- the last
+                    # input before the wait -- not whatever stale
+                    # frame the store happened to hold from before an
+                    # earlier input. Only when a wait_change follows
+                    # before the next input, so ordinary batches pay
+                    # no extra capture (frame-store reuse when the
+                    # number has not moved). A refresh failure is
+                    # SESSION_LOST before this op sends anything.
+                    self._last_input_frame = self._current_frame(
+                        adapter, gen, sess["epoch"])
                 self._run_op(op, deadline, gen, adapter, sess["epoch"])
             except _WaitTimeout:
                 error = "WAIT_TIMEOUT"
@@ -1484,11 +1518,16 @@ class HostService:
             raise HostError(502, "SESSION_LOST", type(e).__name__,
                             reason=reason) from None
         elapsed = self.clock() - started
-        if number is None and elapsed < slice_ms / 1000.0:
-            # Instant-returning adapter (fake) timed out without
-            # blocking: pace the loop so deadline/quiet clocks advance.
-            # A newer frame returns at once, unpaced.
-            self.sleep(slice_ms / 1000.0 - elapsed)
+        # Pace every wait poll to at least WAIT_PACE_MS (U4 review):
+        # a timeout slice paces to the whole slice, and a newer frame
+        # arriving instantly (caret blink, video, fake) paces to
+        # 150ms instead of spinning capture+diff+child processes as
+        # fast as the daemon can answer. The caller captures after
+        # the pace, so frames arriving during it are still seen.
+        pace_s = slice_ms / 1000.0 if number is None else min(
+            WAIT_PACE_MS, slice_ms) / 1000.0
+        if elapsed < pace_s:
+            self.sleep(pace_s - elapsed)
         if self._cancel.is_set():
             raise HostError(409, "STOPPED")
         return number
@@ -1496,16 +1535,24 @@ class HostService:
     def _wait(self, timeout_ms, deadline, stable, quiet_ms=0,
               gen=None, adapter=None, epoch=None):
         """Wait on frame numbers (U4). wait_change compares against
-        the last frame the store held before the most recent input,
-        so a UI that already reacted to the click counts (probe A).
-        wait_stable: quiet means no newer frame for quiet_ms, or only
-        frames differing by <=0.1% (a blinking caret does not reset
-        it). Compared frames are discarded, never cached as shots."""
+        the frame refreshed before the most recent input, so a UI
+        that already reacted to the click counts (probe A); on
+        success the reference is consumed/refreshed to the frame
+        that satisfied it, so a second wait_change waits for the
+        NEXT change instead of re-passing on the same one (U4
+        review). wait_stable: quiet means no frame differing by
+        >0.1% from the anchor frame at the start of the quiet
+        period (a blinking caret does not reset it, but slow drift
+        in <=0.1% steps accumulates against the anchor and does --
+        U4 review: comparing only with the previous frame let drift
+        pass as stable). Compared frames are discarded, never
+        cached as shots."""
         end = min(deadline, self.clock() + timeout_ms / 1000.0)
         if stable:
-            prev = self._current_frame(adapter, gen, epoch)
+            anchor = self._current_frame(adapter, gen, epoch)
             with self._timed("decode"):
-                prev.grey()  # undecodable frame: FRAME_UNREADABLE (U1)
+                anchor.grey()  # undecodable frame: FRAME_UNREADABLE (U1)
+            last = anchor
             stable_since = self.clock()
             while True:
                 if self._cancel.is_set():
@@ -1517,16 +1564,17 @@ class HostService:
                     return False
                 slice_ms = min(250.0, (end - now) * 1000,
                                quiet_ms - (now - stable_since) * 1000)
-                self._wait_slice(adapter, prev.number,
+                self._wait_slice(adapter, last.number,
                                  max(1.0, slice_ms), gen)
                 cur = self._current_frame(adapter, gen, epoch)
-                if cur.number is not None and cur.number == prev.number:
+                if cur.number is not None and cur.number == last.number:
                     continue  # no newer frame: quiet keeps accruing
+                last = cur
                 with self._timed("decode"):
-                    changed = prev.diff_fraction(cur) > 0.001
+                    changed = anchor.diff_fraction(cur) > 0.001
                 if changed:
+                    anchor = cur
                     stable_since = self.clock()
-                prev = cur
         reference = self._last_input_frame
         if reference is None or reference.epoch != epoch:
             reference = self._current_frame(adapter, gen, epoch)
@@ -1538,6 +1586,7 @@ class HostService:
                     and cur.number == reference.number):
                 with self._timed("decode"):
                     if reference.diff_fraction(cur) > 0.001:
+                        self._last_input_frame = cur  # consume/refresh
                         return True
             now = self.clock()
             if now >= end:

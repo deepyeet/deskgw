@@ -1805,6 +1805,152 @@ class TestFrameStoreU4(unittest.TestCase):
             {"op": "wait_change", "timeout_ms": 5000}]})
         self.assertEqual((out["completed_ops"], out["error"]), (1, None))
 
+    # -- U4 review fixes 1-7 -------------------------------------------
+    def test_review1_region_guard_before_equal_frame(self):
+        gw, svc, adapters, _ = self._control()
+        region = svc.screenshot(region=[10, 10, 32, 24])
+        # Same daemon frame (no frame_seq bump): the equal-frame
+        # shortcut must not skip the outside-region guard.
+        self.assertEqual(region.frame_number, adapters[0].frame_seq)
+        for ops in ([{"op": "click", "x": 200, "y": 200,
+                      "button": "left", "count": 1}],
+                    [{"op": "drag", "x": 20, "y": 20,
+                      "x2": 200, "y2": 200}]):  # drag end outside
+            with self.assertRaises(HostError) as cm:
+                svc.batch({"base_shot": region.shot_id, "ops": ops})
+            self.assertEqual(cm.exception.code, "STALE_VIEW")
+        inputs = [c for c in adapters[0].calls
+                  if c[0] in ("click", "drag", "move")]
+        self.assertEqual(inputs, [])  # zero input
+
+    def test_review2_wait_change_reference_refreshed_before_last_input(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()  # blue
+        orig_click = adapters[0].click
+        state = {"white": False}
+
+        def click(x, y, button="left", count=1):
+            orig_click(x, y, button, count)
+            state["white"] = not state["white"]
+            adapters[0].color = (255, 255, 255) if state["white"] \
+                else (64, 128, 192)
+        adapters[0].click = click
+        # Click toggles blue->white->blue. The reference must be the
+        # white frame before the SECOND click; the stale pre-first
+        # blue reference would diff 0 against the final blue and
+        # time out.
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "click", "x": 10, "y": 10, "button": "left",
+             "count": 1},
+            {"op": "click", "x": 10, "y": 10, "button": "left",
+             "count": 1},
+            {"op": "wait_change", "timeout_ms": 1000}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (3, None))
+
+    def test_review2_wait_change_consumed_second_wait_needs_new_change(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        orig_click = adapters[0].click
+
+        def click(x, y, button="left", count=1):
+            orig_click(x, y, button, count)
+            adapters[0].color = (255, 255, 255)
+        adapters[0].click = click
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "click", "x": 10, "y": 10, "button": "left",
+             "count": 1},
+            {"op": "wait_change", "timeout_ms": 1000},
+            {"op": "wait_change", "timeout_ms": 1000}]})
+        # First wait consumes the click's change; the second must
+        # wait for another and time out, not re-pass on the same one.
+        self.assertEqual((out["completed_ops"], out["error"]),
+                         (2, "WAIT_TIMEOUT"))
+
+    def test_review3_wait_pacing_150ms_on_instant_frame(self):
+        gw, svc, adapters, clock = self._control()
+        arm_epoch = gw.sessions.get("host")["epoch"]
+        adapters[0].on_wait = lambda after: setattr(
+            adapters[0], "frame_seq", after + 1)
+        started = clock.t
+        number = svc._wait_slice(adapters[0], adapters[0].frame_seq,
+                                 250.0, svc._gen)
+        self.assertIsNotNone(number)
+        # Instant newer frame still paced to 150ms (fake sleep
+        # advances the fake clock).
+        self.assertGreaterEqual(clock.t - started, 0.150)
+        self.assertLess(clock.t - started, 0.250)
+        self.assertEqual(arm_epoch, gw.sessions.get("host")["epoch"])
+
+    def test_review4_atomic_gen_store_clear_cannot_be_undone(self):
+        from deskgw.frames import Frame, FrameStore
+        store = FrameStore()
+        frame = Frame(1, 1, png())
+        cleared = threading.Event()
+
+        def predicate():
+            # Teardown clear racing the store: with an atomic
+            # check-and-store it blocks on the store lock until the
+            # store lands, then removes the frame. Split check/store
+            # let the clear finish here and the store repopulate.
+            t = threading.Thread(
+                target=lambda: (store.clear(), cleared.set()))
+            t.start()
+            time.sleep(0.1)
+            self.assertFalse(cleared.is_set())  # clear is blocked
+            return True
+        self.assertTrue(store.store_if(frame, predicate))
+        self.assertTrue(cleared.wait(2))
+        self.assertIsNone(store.peek())  # clear won, nothing stored
+        # Predicate false (gen moved) stores nothing.
+        self.assertFalse(store.store_if(frame, lambda: False))
+        self.assertIsNone(store.peek())
+
+    def test_review5_wait_stable_anchor_catches_slow_drift(self):
+        gw, svc, adapters, clock = self._control()
+        shot = svc.screenshot()
+        from PIL import Image
+        state = {"step": 0}
+
+        def shot_png():
+            img = Image.new("RGB", (W, H), adapters[0].color)
+            for x in range(min(W, state["step"] * 10)):
+                for y in range(5):
+                    img.putpixel((x, y), (255, 255, 255))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+
+        def on_wait(after):
+            # Each step adds ~0.065% white: under the 0.1% per-frame
+            # threshold, over it cumulatively against the anchor.
+            clock.t += 0.25
+            state["step"] += 1
+            adapters[0].frame_seq += 1
+        adapters[0].on_wait = on_wait
+        adapters[0].screenshot = shot_png
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "wait_stable", "quiet_ms": 400, "timeout_ms": 2000}]})
+        self.assertEqual(out["error"], "WAIT_TIMEOUT")
+
+    def test_review7_full_frame_stale_threshold_1pct(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        from PIL import Image
+        img = Image.new("RGB", (W, H), adapters[0].color)
+        for x in range(7):  # ~2.2% of the frame: >1%, <5%
+            for y in range(H):
+                img.putpixel((x, y), (255, 255, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        adapters[0].screenshot = lambda: buf.getvalue()
+        adapters[0].frame_seq += 1
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": shot.shot_id, "ops": [
+                {"op": "key", "chord": "esc"}]})
+        self.assertEqual(cm.exception.code, "STALE_VIEW")
+        inputs = [c for c in adapters[0].calls if c[0] == "key"]
+        self.assertEqual(inputs, [])
+
     def test_screenshot_waits_for_op_lock(self):
         gw, svc, adapters, _ = self._control()
         svc.screenshot()

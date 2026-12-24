@@ -102,6 +102,7 @@ MAX_SCREENSHOT_BYTES = 33554432
 MAX_TYPE_CHARS = 4096
 TYPE_CHUNK_CHARS = 96  # type-unicode hard limit in 0.2.0
 WHEEL_NOTCH = 120      # RDP wheel delta per notch; scroll dx/dy are notches
+WAIT_FRAME_GRACE_S = 5.0  # child startup/IPC grace past a wait slice
 _STATE_MAP = {"connected": "ready", "connecting": "connecting",
               "nosession": "closed", "disconnected": "closed",
               "failed": "failed"}
@@ -895,13 +896,20 @@ class RdpAdapter:
         if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) \
                 or not 0 <= timeout_ms <= 60000:
             raise PolicyError("bad wait timeout")
-        proc_timeout = max(self._timeout, timeout_ms / 1000.0 + 5.0)
+        # Proc timeout is the wait slice plus a grace for child
+        # startup/IPC, never the (much larger) connect timeout, and
+        # exceeding it RAISES (U4 review): the daemon answers a wait
+        # itself at timeout_ms, so a child still running slice+grace
+        # later is a hung daemon, not a wait timeout. Returning None
+        # here masked the hang as "no new frame" and the host looped
+        # slices against a dead daemon until the batch deadline.
+        proc_timeout = timeout_ms / 1000.0 + WAIT_FRAME_GRACE_S
         try:
             out = self._run(self._build_argv(
                 "wait-frame", "--after-frame", str(after),
                 "--timeout-ms", str(timeout_ms)), timeout_s=proc_timeout)
         except AdapterTimeout:
-            return None  # child killed at proc timeout: no new frame
+            raise  # hung daemon (slice+grace exceeded): not a timeout reply
         except AdapterError as e:
             text = str(e).lower()
             if "timed out" in text or "timeout" in text:

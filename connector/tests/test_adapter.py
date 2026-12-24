@@ -342,6 +342,27 @@ class FrameNumberU4Tests(unittest.TestCase):
             a.wait_frame_after(-1,1000)
         with self.assertRaises(PolicyError):
             a.wait_frame_after(6,60001)
+    def test_wait_frame_daemon_hang_slice_plus_grace_raises(self):
+        # U4 review 6: proc timeout is slice+grace (not the 30s
+        # connect timeout) and exceeding it raises AdapterTimeout
+        # instead of returning None as if the daemon had answered
+        # "timed out" -- a hung daemon must not read as no-new-frame.
+        import subprocess as sp
+        from rdp_adapter import AdapterTimeout
+        seen={}
+        def hang(argv,stdin,timeout):
+            seen["t"]=timeout
+            raise sp.TimeoutExpired(argv,timeout)
+        a=RdpAdapter(Path("/bin/x"),cfg(),timeout_s=30.0,runner=hang)
+        with self.assertRaises(AdapterTimeout):
+            a.wait_frame_after(6,250)
+        self.assertAlmostEqual(seen["t"],5.25)
+        # The daemon's own timeout reply still returns None.
+        class P:
+            returncode=1; stdout=b""
+            stderr=b"Error: frame wait timed out at frame 6"
+        a=self._adapter(lambda argv,stdin,t: P())
+        self.assertIsNone(a.wait_frame_after(6,250))
 
 class FakeIntegrationTests(unittest.TestCase):
     def setUp(self):

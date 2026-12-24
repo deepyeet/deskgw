@@ -122,6 +122,21 @@ class FrameStore:
             self._frame = frame
         return frame
 
+    def store_if(self, frame, still_current):
+        """Store only if `still_current()` holds, atomically with
+        respect to clear() (U4 review): the predicate is evaluated
+        under the store lock, so teardown either clears after this
+        store (removing the frame) or bumps the generation first
+        (making the predicate false). A check-then-store split across
+        the lock let a capture racing STOP repopulate the store after
+        teardown had cleared it. The predicate must not call back
+        into the store or take the host state lock."""
+        with self._lock:
+            if still_current():
+                self._frame = frame
+                return True
+            return False
+
     def current(self, adapter, gen, epoch, capture=None,
                 still_current=None):
         """Current frame: reuse on exact (epoch, number) match, else
@@ -148,6 +163,8 @@ class FrameStore:
                 return stored
         png = capture() if capture is not None else adapter.screenshot()
         frame = Frame(number, epoch, png)
-        if still_current is None or still_current():
+        if still_current is None:
             self.store(frame)
+        else:
+            self.store_if(frame, still_current)
         return frame
