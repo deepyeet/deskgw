@@ -26,13 +26,25 @@ re-plan from a fresh shot instead of replaying the same ops.
 Commands:
   status | host-status       lease/session status (JSON)
   open | close               explicit RDP session open/close
-  screenshot [--region x,y,w,h] [--out PATH] [--no-open]
+  screenshot [--region x,y,w,h] [--zoom x,y,w,h] [--out PATH] [--no-open]
   batch --ops '[{...}]' | --ops-file FILE [--base-shot ID] [--out PATH]
+        [--settle-ms N]
   click X Y [--button B] [--count N] [--base-shot ID] [--out PATH]
+        [--settle-ms N]
   key CHORD | type TEXT      one-op batches (chained base)
+
+On a gateway with api>=2 (learned from host-status or the
+X-Deskgw-Api header and remembered in state), a full screenshot is a
+full-size JPEG and an action is ONE request: batch_id + settle, JPEG
+post-shot inline with the JSON result in a header. A lost batch
+response is resolved by polling the batch_id outcome, never by
+resending. On api 1 the U3 flow (batch + post-shot fetch) is used.
+--zoom crops the remembered base shot gateway-side (no capture).
   ack SHOT_ID                delete a cached shot gateway-side
   aim X Y [--size 160]       local zoom crop of last shot, crosshair, no input
-  bench [--shots N]          latency; does not clobber the chained base
+  bench [--shots N] [--keepalive]
+                             latency + server timings; --keepalive
+                             compares reused vs fresh connections
   stats                      p50/p95 per command from the local trace
   lr status|search [QUERY]|preview ID|plan ID SETTINGS.json|
      apply PLAN_ID|restore RECEIPT_ID|export ID...
@@ -42,8 +54,8 @@ Never print or log the credential; it is a surrogate swapped in on egress.
 The trace records command name, timings and error code only -- never typed
 text, coordinates or images.
 """
-import argparse, json, os, re, stat, sys, time, urllib.error, urllib.parse
-import urllib.request
+import argparse, http.client, json, os, re, secrets, ssl, stat, sys
+import time, urllib.error, urllib.parse, urllib.request
 
 BASE = "https://raspberrypi.tail1d4696.ts.net:8443"
 HOST = "raspberrypi.tail1d4696.ts.net"
@@ -88,8 +100,18 @@ class HttpTransport:
     """Real transport: surrogate credential via egress proxy, host pinned.
 
     Refuses without a proxy (the surrogate swap path), refuses redirects,
-    and only ever talks to the allowlisted gateway host.
+    and only ever talks to the allowlisted gateway host. One
+    http.client connection per process, reused across requests (U6):
+    whether that saves round trips depends on the egress proxy
+    reusing its own upstream connection, which `bench --keepalive`
+    measures. A reused connection that died idle is retried once on
+    a fresh connection only for requests that are safe to repeat
+    (GETs, screenshot/session/ack); a batch is never retried here --
+    its batch_id outcome lookup resolves what happened.
     """
+    _REPEATABLE_PATHS = ("/v1/host/screenshot", "/v1/host/session",
+                         "/v1/host/ack")
+
     def __init__(self, base=BASE, host=HOST):
         parsed = urllib.parse.urlsplit(base)
         if parsed.scheme != "https" or (parsed.hostname or "") != host:
@@ -97,18 +119,10 @@ class HttpTransport:
                               detail="gateway host is not allowlisted")
         self.base = base.rstrip("/")
         self.host = host
+        self.port = parsed.port or 443
+        self._conn = None
 
-    def __call__(self, method, path, body=None, timeout=60):
-        # Imported lazily: only present on the Muse VM, and tests inject
-        # a fake transport instead of touching credentials/proxy at all.
-        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-        from dynamic_credentials import add_surrogate_to_request
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(
-            self.base + path, data=data, method=method,
-            headers={"Content-Type": "application/json"})
-        add_surrogate_to_request(req, "custom.deskgw",
-                                 allowed_hosts=[self.host])
+    def _proxy_endpoint(self):
         proxy_env = (os.environ.get("HTTPS_PROXY")
                      or os.environ.get("https_proxy") or "")
         if not proxy_env:
@@ -116,20 +130,92 @@ class HttpTransport:
                 "NO_PROXY",
                 detail="HTTPS_PROXY unset: refusing direct connection "
                        "(surrogate swap path required)")
-        handlers = [NoRedirect(), urllib.request.ProxyHandler(
-            {"https": proxy_env.rsplit(":", 1)[0] + ":3130"})]
-        opener = urllib.request.build_opener(*handlers)
+        # The surrogate swap listens on the proxy host, port 3130.
+        parsed = urllib.parse.urlsplit(
+            proxy_env.rsplit(":", 1)[0] + ":3130")
+        return parsed.hostname, parsed.port or 3130
+
+    def _request_headers(self, path, headers):
+        # Imported lazily: only present on the Muse VM, and tests
+        # inject a fake transport instead of touching credentials.
+        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import add_surrogate_to_request
+        req = urllib.request.Request(self.base + path, method="GET")
+        add_surrogate_to_request(req, "custom.deskgw",
+                                 allowed_hosts=[self.host])
+        out = {"Content-Type": "application/json"}
+        out.update(headers or {})
+        for k, v in req.headers.items():  # Authorization surrogate
+            out[k] = v
+        return out
+
+    def _new_connection(self, timeout):
+        proxy_host, proxy_port = self._proxy_endpoint()
+        conn = http.client.HTTPSConnection(
+            proxy_host, proxy_port, timeout=timeout,
+            context=ssl.create_default_context())
+        conn.set_tunnel(self.host, self.port)
+        return conn
+
+    def _drop_connection(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def close(self):
+        self._drop_connection()
+
+    def _send(self, conn, method, path, data, headers, timeout):
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        if 300 <= resp.status < 400:
+            raise TransportError("redirect refused")
+        return (resp.status,
+                {k.lower(): v for k, v in resp.headers.items()},
+                raw, resp.will_close)
+
+    def __call__(self, method, path, body=None, timeout=60,
+                 headers=None, fresh=False):
+        data = json.dumps(body).encode() if body is not None else None
+        hdrs = self._request_headers(path, headers)
+        repeatable = method == "GET" or path in self._REPEATABLE_PATHS
         t0 = time.monotonic()
-        try:
-            with opener.open(req, timeout=timeout) as r:
-                return (r.status,
-                        {k.lower(): v for k, v in r.headers.items()},
-                        r.read(), time.monotonic() - t0)
-        except urllib.error.HTTPError as e:
-            return (e.code, {k.lower(): v for k, v in e.headers.items()},
-                    e.read(), time.monotonic() - t0)
-        except Exception as e:
-            raise TransportError(type(e).__name__) from None
+        attempts = 2 if repeatable and not fresh else 1
+        for attempt in range(attempts):
+            conn = None
+            try:
+                if fresh:
+                    conn = self._new_connection(timeout)
+                else:
+                    if self._conn is None:
+                        self._conn = self._new_connection(timeout)
+                    conn = self._conn
+                status, resp_headers, raw, will_close = self._send(
+                    conn, method, path, data, hdrs, timeout)
+                if fresh or will_close:
+                    conn.close()
+                    if conn is self._conn:
+                        self._conn = None
+                return status, resp_headers, raw, time.monotonic() - t0
+            except HelperError:
+                raise
+            except Exception as e:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    if conn is self._conn:
+                        self._conn = None
+                if attempt + 1 < attempts:
+                    continue  # idle connection died; repeatable only
+                raise TransportError(type(e).__name__) from None
 
 
 class StateStore:
@@ -172,7 +258,7 @@ class StateStore:
 
     def load(self):
         empty = {"shot_id": None, "epoch": None, "image_path": None,
-                 "opened_lease": None}
+                 "opened_lease": None, "api": None}
         try:
             st = os.lstat(self.path)
         except FileNotFoundError:
@@ -291,6 +377,27 @@ def png_dimensions(png):
     return None
 
 
+def image_dimensions(data):
+    """PNG or JPEG dimensions without decoding the whole frame."""
+    dims = png_dimensions(data)
+    if dims:
+        return dims
+    if data.startswith(JPEG_MAGIC):
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                return None
+            marker = data[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2):  # SOF0/1/2
+                return [int.from_bytes(data[i + 7:i + 9], "big"),
+                        int.from_bytes(data[i + 5:i + 7], "big")]
+            length = int.from_bytes(data[i + 2:i + 4], "big")
+            if length < 2:
+                return None
+            i += 2 + length
+    return None
+
+
 def is_black_frame(png):
     """First frame after connect can be black+cursor; detect near-black."""
     try:
@@ -309,9 +416,13 @@ def validate_out(out):
                           detail="host screenshots: --out must be under /tmp")
 
 
-def save_image(data, out=None, magic=PNG_MAGIC, prefix="deskgw-host-",
-               suffix=".png"):
+def save_image(data, out=None, magic=None, prefix="deskgw-host-",
+               suffix=None):
     validate_out(out)
+    if magic is None:  # PNG (api 1 / region) or JPEG (api 2 full frame)
+        magic = JPEG_MAGIC if data.startswith(JPEG_MAGIC) else PNG_MAGIC
+        suffix = suffix or (".jpg" if magic is JPEG_MAGIC else ".png")
+    suffix = suffix or ".png"
     if not data.startswith(magic):
         raise HelperError("BAD_IMAGE",
                           detail="gateway returned unexpected image body")
@@ -454,7 +565,8 @@ class Helper:
         self.requests = 0
 
     # -- transport with BUSY/429 retry ------------------------------------
-    def call(self, method, path, body=None, timeout=60):
+    def call(self, method, path, body=None, timeout=60, headers=None,
+             fresh=False):
         """Retry BUSY/RATE_LIMITED/429 up to 3 times with backoff: both are
         refused before any input runs. Connection errors are never retried
         here; the caller decides what an unknown outcome means."""
@@ -463,7 +575,8 @@ class Helper:
             self.requests += 1
             try:
                 status, headers, raw, dt = self.transport(
-                    method, path, body, timeout)
+                    method, path, body, timeout, headers=headers,
+                    fresh=fresh)
             except TransportError as e:
                 # JSON everywhere (U3 review 3): no command may die with
                 # a raw TransportError traceback. Batch callers upgrade
@@ -479,9 +592,24 @@ class Helper:
                 continue
             return status, headers, raw, dt
 
-    def call_json(self, method, path, body=None, timeout=60):
-        status, _h, raw, dt = self.call(method, path, body, timeout)
+    def call_json(self, method, path, body=None, timeout=60, fresh=False):
+        status, _h, raw, dt = self.call(method, path, body, timeout,
+                                        fresh=fresh)
         return status, _err_doc(raw), dt
+
+    def _learn_api(self, headers=None, doc=None):
+        """Record gateway api version (status doc or X-Deskgw-Api
+        header) so the next batch knows whether the one-request
+        JPEG/batch_id flow is available without spending a request
+        to ask -- that would defeat it."""
+        api = None
+        if isinstance(doc, dict) and isinstance(doc.get("api"), int):
+            api = doc["api"]
+        elif headers and str(headers.get("x-deskgw-api", "")).isdigit():
+            api = int(headers["x-deskgw-api"])
+        if api is not None and self.state.load().get("api") != api:
+            self.state.update(api=api)
+        return api
 
     def _json_or_die(self, method, path, body=None, timeout=60):
         status, doc, dt = self.call_json(method, path, body, timeout)
@@ -497,6 +625,7 @@ class Helper:
 
     def host_status(self):
         doc, dt = self._json_or_die("GET", "/v1/host/status")
+        self._learn_api(doc=doc)
         # Observing a READY session counts as this lease's open
         # (pre-open tracking, U3 review 1).
         if doc.get("state") == "READY" \
@@ -567,12 +696,20 @@ class Helper:
 
     # -- screenshot -----------------------------------------------------------
     def screenshot(self, region=None, out=None, auto_open=True,
-                   store_base=True):
+                   store_base=True, of=None):
         validate_out(out)
-        body = {"region": region} if region else {}
+        body = {}
+        if region:
+            body["region"] = region
+        if of:
+            body["of"] = of
+        # Full frame: ask for JPEG (api>=2 transcodes full-size q70;
+        # api 1 ignores Accept and returns PNG, detected by magic).
+        # Region shots are always PNG, so no Accept there.
+        req_headers = {"Accept": "image/jpeg"} if region is None else None
         t0 = time.monotonic()
         status, headers, raw, _dt = self.call(
-            "POST", "/v1/host/screenshot", body)
+            "POST", "/v1/host/screenshot", body, headers=req_headers)
         opened = False
         if status == 409 and auto_open \
                 and _err_doc(raw).get("error") == "SESSION_NOT_READY":
@@ -581,7 +718,8 @@ class Helper:
             for _ in range(5):
                 self.sleep(0.5)
                 status, headers, raw, _dt = self.call(
-                    "POST", "/v1/host/screenshot", body)
+                    "POST", "/v1/host/screenshot", body,
+                    headers=req_headers)
                 if status != 409:
                     break
         if status != 200:
@@ -592,7 +730,7 @@ class Helper:
             self._ack_quiet(headers.get("x-shot-id"))
             self.sleep(1.0)
             status, headers, raw, _dt = self.call(
-                "POST", "/v1/host/screenshot", body)
+                "POST", "/v1/host/screenshot", body, headers=req_headers)
             if status != 200:
                 raise HelperError(
                     _err_doc(raw).get("error", "GATEWAY_ERROR"), http=status)
@@ -609,6 +747,9 @@ class Helper:
         # taking the owner's console. X-Lease-Id costs no extra request;
         # an older gateway without it gets one status fetch as fallback.
         fields = {}
+        api = headers.get("x-deskgw-api")
+        if str(api).isdigit():
+            fields["api"] = int(api)
         lease_id = headers.get("x-lease-id") or None
         if lease_id is None:
             try:
@@ -639,10 +780,28 @@ class Helper:
         return {"shot_id": shot_id, "path": path, "bytes": len(raw),
                 "sha256": headers.get("x-shot-sha256"),
                 "epoch": headers.get("x-session-epoch"), "region": region,
-                "dimensions": png_dimensions(raw),
+                "dimensions": image_dimensions(raw),
+                "format": "jpeg" if raw.startswith(JPEG_MAGIC) else "png",
+                "server_timing": headers.get("server-timing"),
                 "opened_session": opened, "attempts": attempts,
                 "black_frame": black, "base_stored": base_stored,
                 "elapsed_s": round(time.monotonic() - t0, 3)}
+
+    def zoom(self, region, out=None):
+        """Lossless crop of the remembered base shot via gateway
+        `of` (api>=2): no capture, base unchanged. On api 1 use
+        `aim` (local crop) instead."""
+        state = self.state.load()
+        if not state.get("shot_id"):
+            raise HelperError("NO_BASE",
+                              detail="no remembered shot to zoom from; "
+                                     "take a screenshot first")
+        if state.get("api") is not None and state["api"] < 2:
+            raise HelperError("ZOOM_REQUIRES_API2",
+                              detail="gateway api<2 has no crop-of-cached; "
+                                     "use aim for a local crop")
+        return self.screenshot(region=region, out=out, auto_open=False,
+                               store_base=False, of=state["shot_id"])
 
     # -- batch / input --------------------------------------------------------
     def _resolve_base(self, base_shot):
@@ -659,10 +818,225 @@ class Helper:
             detail="no remembered shot for this session; take a screenshot "
                    "first (input is never based on a fresh unseen shot)")
 
-    def batch(self, ops, base_shot=None, out=None):
+    def _batch_http_error(self, status, doc, bheaders):
+        """Non-200 batch response: STALE_VIEW recovery shot, base
+        clearing, never a resend. Always raises."""
+        error = doc.get("error", "GATEWAY_ERROR")
+        if error == "DUPLICATE_BATCH":
+            self.state.clear_base()
+            raise HelperError(
+                "DUPLICATE_BATCH", http=status,
+                outcome=doc.get("outcome"), do_not_resend=True,
+                detail="batch_id already ran; outcome attached, "
+                       "do not resend, look before acting")
+        if error == "STALE_VIEW":
+            # Re-plan at once: fresh shot becomes the new base, the
+            # batch is NOT resent (zero input was delivered).
+            # Recovery never auto-opens (U3 review 2): if the
+            # session closed meanwhile, surface that instead of
+            # silently taking the console again.
+            self._record_opened_lease(bheaders.get("x-lease-id"))
+            self.state.clear_base()
+            stale = {"do_not_resend": True, "input_delivered": False,
+                     "detail": "nothing was sent; re-plan from the "
+                               "new shot, do not resend the batch"}
+            try:
+                info = self.screenshot(auto_open=False)
+            except HelperError as rec:
+                raise HelperError("STALE_VIEW", http=status,
+                                  recovery_error=rec.error,
+                                  **stale) from None
+            raise HelperError("STALE_VIEW", http=status,
+                              shot_id=info["shot_id"], path=info["path"],
+                              bytes=info["bytes"], epoch=info["epoch"],
+                              dimensions=info["dimensions"],
+                              base_stored=info["base_stored"], **stale)
+        if error in CLEAR_BASE_ERRORS:
+            self.state.clear_base()
+        raise HelperError(error, http=status)
+
+    def _store_post_shot(self, result, raw, out, t0, epoch_hint=None):
+        """Save a post-shot image (PNG or JPEG) and chain it as the
+        next base; black frame clears the base and raises. Mutates
+        and returns result."""
+        shot_id = result.get("shot_id")
+        if is_black_frame(raw):
+            self.state.clear_base()
+            result.update(path=save_image(raw, out), bytes=len(raw),
+                          base_stored=False, do_not_resend=True,
+                          detail="input was delivered; do not resend",
+                          total_elapsed_s=round(time.monotonic() - t0, 3))
+            raise HelperError(
+                "POST_SHOT_BLACK",
+                **{k: v for k, v in result.items() if k != "error"})
+        result["path"] = save_image(raw, out)
+        result["bytes"] = len(raw)
+        result["dimensions"] = image_dimensions(raw)
+        result["format"] = "jpeg" if raw.startswith(JPEG_MAGIC) else "png"
+        epoch = epoch_hint
+        if epoch is None:
+            epoch = result.get("epoch", self.state.load().get("epoch"))
+        self.state.update(
+            shot_id=shot_id,
+            epoch=int(epoch) if str(epoch).isdigit() else epoch,
+            image_path=result["path"])
+        result["base_stored"] = True
+        return result
+
+    def _finish_batch(self, result, t0):
+        result["total_elapsed_s"] = round(time.monotonic() - t0, 3)
+        if result.get("error"):
+            # Partial/refused/unknown outcome: replaying the whole
+            # batch could re-deliver completed ops (U3 review 4).
+            result.setdefault("do_not_resend", True)
+            raise HelperError(result["error"],
+                              **{k: v for k, v in result.items()
+                                 if k != "error"})
+        return result
+
+    def _poll_batch_outcome(self, batch_id, wait_s):
+        """Response lost after a batch_id batch: poll the stored
+        outcome (bearer-only, no lease) and report it. Never resend.
+        Returns the done outcome dict or None."""
+        deadline = time.monotonic() + 65 + wait_s
+        while True:
+            try:
+                status, doc, _dt = self.call_json(
+                    "GET", f"/v1/host/batch/{batch_id}")
+            except HelperError:
+                status, doc = 0, {}
+            if status == 200 and doc.get("state") == "done":
+                return doc
+            if time.monotonic() >= deadline:
+                return None
+            self.sleep(0.5)
+
+    def batch(self, ops, base_shot=None, out=None, settle_ms=None):
         validate_out(out)
+        if settle_ms is not None and (isinstance(settle_ms, bool)
+                                      or not isinstance(settle_ms, int)
+                                      or not 0 <= settle_ms <= 3000):
+            raise HelperError("BAD_SETTLE",
+                              detail="settle_ms must be int 0..3000")
         ops = normalize_ops(ops)
         base = self._resolve_base(base_shot)
+        if (self.state.load().get("api") or 0) >= 2:
+            return self._batch_v2(ops, base, out, settle_ms)
+        return self._batch_v1(ops, base, out)
+
+    def _batch_v2(self, ops, base, out, settle_ms):
+        """One request per action (U6): batch_id + Accept image/jpeg;
+        JPEG post-shot inline, JSON result in X-Deskgw-Result. A lost
+        response is resolved by polling the batch_id outcome."""
+        t0 = time.monotonic()
+        wait_s = sum(op.get("timeout_ms", 0) for op in ops
+                     if op["op"] in ("wait_change", "wait_stable")) / 1000.0
+        batch_id = secrets.token_hex(16)
+        body = {"base_shot": base, "ops": ops, "batch_id": batch_id}
+        if settle_ms is not None:
+            body["settle_ms"] = settle_ms
+        try:
+            status, bheaders, raw, dt = self.call(
+                "POST", "/v1/host/batch", body, timeout=60 + wait_s,
+                headers={"Accept": "image/jpeg"})
+        except HelperError as e:
+            if e.error != "CONNECTION_ERROR":
+                raise
+            outcome = self._poll_batch_outcome(batch_id, wait_s)
+            self.state.clear_base()
+            if outcome is not None:
+                raise HelperError(
+                    "CONNECTION_ERROR", outcome=outcome,
+                    outcome_unknown=False, do_not_resend=True,
+                    batch_id=batch_id,
+                    detail="batch response lost; outcome recovered by "
+                           "batch_id, do not resend, base cleared, "
+                           "look before acting") from None
+            raise HelperError(
+                "CONNECTION_ERROR", outcome_unknown=True,
+                do_not_resend=True, batch_id=batch_id,
+                detail="batch outcome unknown; do not resend, base "
+                       "cleared, look before acting") from None
+        self._learn_api(headers=bheaders)
+        if raw.startswith(JPEG_MAGIC):
+            try:
+                doc = json.loads(bheaders.get("x-deskgw-result") or "")
+                if not isinstance(doc, dict):
+                    raise ValueError
+            except ValueError:
+                self.state.clear_base()
+                raise HelperError(
+                    "BAD_RESULT_HEADER", http=status, do_not_resend=True,
+                    detail="input was delivered; do not resend, "
+                           "look before acting") from None
+            if status != 200:
+                self._batch_http_error(status, doc, bheaders)
+            self._record_opened_lease(bheaders.get("x-lease-id"))
+            result = {**doc, "base_shot": base,
+                      "batch_elapsed_s": round(dt, 3),
+                      "server_timing": bheaders.get("server-timing")}
+            if not result.get("shot_id"):
+                self.state.clear_base()
+                result["base_stored"] = False
+            else:
+                self._store_post_shot(
+                    result, raw, out, t0,
+                    epoch_hint=bheaders.get("x-session-epoch"))
+            return self._finish_batch(result, t0)
+        doc = _err_doc(raw)
+        if status != 200:
+            self._batch_http_error(status, doc, bheaders)
+        if not isinstance(doc, dict):
+            self.state.clear_base()
+            raise HelperError("NON_JSON_BATCH", http=status)
+        # JSON body: no post-shot, or JPEG transcode fell back and
+        # the shot is fetchable by id (one extra request, rare).
+        self._record_opened_lease(bheaders.get("x-lease-id"))
+        result = {**doc, "base_shot": base,
+                  "batch_elapsed_s": round(dt, 3),
+                  "server_timing": bheaders.get("server-timing")}
+        if not result.get("shot_id"):
+            self.state.clear_base()
+            result["base_stored"] = False
+            return self._finish_batch(result, t0)
+        return self._fetch_post_shot(result, out, t0)
+
+    def _fetch_post_shot(self, result, out, t0):
+        shot_id = result["shot_id"]
+        sid = urllib.parse.quote(shot_id, safe="")
+        try:
+            s2, _h, raw, dt2 = self.call(
+                "GET", f"/v1/host/screenshot/{sid}",
+                headers={"Accept": "image/jpeg"})
+        except HelperError as e:
+            if e.error != "CONNECTION_ERROR":
+                raise
+            s2, _h, raw, dt2 = 0, {}, b"", 0.0
+        result["fetch_elapsed_s"] = round(dt2, 3)
+        if s2 == 200 and (raw.startswith(PNG_MAGIC)
+                          or raw.startswith(JPEG_MAGIC)):
+            self._store_post_shot(result, raw, out, t0,
+                                  epoch_hint=_h.get("x-session-epoch"))
+        else:
+            # A failed post-shot fetch clears the base: the screen may
+            # have changed and the agent has not seen it.
+            self.state.clear_base()
+            result["base_stored"] = False
+            result["fetch_http"] = s2
+            result["fetch_error"] = _err_doc(raw).get("error") \
+                if s2 else "CONNECTION_ERROR"
+            result["do_not_resend"] = True
+            result["detail"] = "input was delivered; do not resend"
+            result["total_elapsed_s"] = round(time.monotonic() - t0, 3)
+            raise HelperError("POST_SHOT_FETCH_FAILED",
+                              **{k: v for k, v in result.items()
+                                 if k != "error"})
+        return self._finish_batch(result, t0)
+
+    def _batch_v1(self, ops, base, out):
+        """Api 1 flow (U3): batch JSON, then fetch the post-shot.
+        Also the first batch against an api-2 gateway whose version
+        is not yet learned; the response header teaches it."""
         t0 = time.monotonic()
         wait_s = sum(op.get("timeout_ms", 0) for op in ops
                      if op["op"] in ("wait_change", "wait_stable")) / 1000.0
@@ -682,33 +1056,9 @@ class Helper:
                 do_not_resend=True,
                 detail="batch outcome unknown; do not resend, base "
                        "cleared, look before acting") from None
+        self._learn_api(headers=bheaders)
         if status != 200:
-            error = doc.get("error", "GATEWAY_ERROR")
-            if error == "STALE_VIEW":
-                # Re-plan at once: fresh shot becomes the new base, the
-                # batch is NOT resent (zero input was delivered).
-                # Recovery never auto-opens (U3 review 2): if the
-                # session closed meanwhile, surface that instead of
-                # silently taking the console again.
-                self._record_opened_lease(bheaders.get("x-lease-id"))
-                self.state.clear_base()
-                stale = {"do_not_resend": True, "input_delivered": False,
-                         "detail": "nothing was sent; re-plan from the "
-                                   "new shot, do not resend the batch"}
-                try:
-                    info = self.screenshot(auto_open=False)
-                except HelperError as rec:
-                    raise HelperError("STALE_VIEW", http=status,
-                                      recovery_error=rec.error,
-                                      **stale) from None
-                raise HelperError("STALE_VIEW", http=status,
-                                  shot_id=info["shot_id"], path=info["path"],
-                                  bytes=info["bytes"], epoch=info["epoch"],
-                                  dimensions=info["dimensions"],
-                                  base_stored=info["base_stored"], **stale)
-            if error in CLEAR_BASE_ERRORS:
-                self.state.clear_base()
-            raise HelperError(error, http=status)
+            self._batch_http_error(status, doc, bheaders)
         if not isinstance(doc, dict):
             self.state.clear_base()
             raise HelperError("NON_JSON_BATCH", http=status)
@@ -716,76 +1066,27 @@ class Helper:
         # lease (pre-open tracking for explicit-base callers too).
         self._record_opened_lease(bheaders.get("x-lease-id"))
         result = {**doc, "base_shot": base,
-                  "batch_elapsed_s": round(dt, 3)}
-        shot_id = doc.get("shot_id")
-        if not shot_id:
+                  "batch_elapsed_s": round(dt, 3),
+                  "server_timing": bheaders.get("server-timing")}
+        if not result.get("shot_id"):
             self.state.clear_base()
             result["base_stored"] = False
-        else:
-            sid = urllib.parse.quote(shot_id, safe="")
-            try:
-                s2, _h, raw, dt2 = self.call(
-                    "GET", f"/v1/host/screenshot/{sid}")
-            except HelperError as e:
-                if e.error != "CONNECTION_ERROR":
-                    raise
-                s2, _h, raw, dt2 = 0, {}, b"", 0.0
-            result["fetch_elapsed_s"] = round(dt2, 3)
-            if s2 == 200 and raw.startswith(PNG_MAGIC) \
-                    and is_black_frame(raw):
-                self.state.clear_base()
-                result.update(path=save_image(raw, out), bytes=len(raw),
-                              base_stored=False, do_not_resend=True,
-                              detail="input was delivered; do not resend",
-                              total_elapsed_s=round(
-                                  time.monotonic() - t0, 3))
-                raise HelperError(
-                    "POST_SHOT_BLACK",
-                    **{k: v for k, v in result.items() if k != "error"})
-            if s2 == 200 and raw.startswith(PNG_MAGIC):
-                result["path"] = save_image(raw, out)
-                result["bytes"] = len(raw)
-                epoch = _h.get("x-session-epoch")
-                if epoch is None:
-                    epoch = self.state.load().get("epoch")
-                self.state.update(
-                    shot_id=shot_id,
-                    epoch=int(epoch) if str(epoch).isdigit() else epoch,
-                    image_path=result["path"])
-                result["base_stored"] = True
-            else:
-                # A failed post-shot fetch clears the base: the screen may
-                # have changed and the agent has not seen it.
-                self.state.clear_base()
-                result["base_stored"] = False
-                result["fetch_http"] = s2
-                result["fetch_error"] = _err_doc(raw).get("error") \
-                    if s2 else "CONNECTION_ERROR"
-                result["do_not_resend"] = True
-                result["detail"] = "input was delivered; do not resend"
-                result["total_elapsed_s"] = round(time.monotonic() - t0, 3)
-                raise HelperError("POST_SHOT_FETCH_FAILED",
-                                  **{k: v for k, v in result.items()
-                                     if k != "error"})
-        result["total_elapsed_s"] = round(time.monotonic() - t0, 3)
-        if doc.get("error"):
-            # Partial/refused/unknown outcome: replaying the whole
-            # batch could re-deliver completed ops (U3 review 4).
-            result.setdefault("do_not_resend", True)
-            raise HelperError(doc["error"],
-                              **{k: v for k, v in result.items()
-                                 if k != "error"})
-        return result
+            return self._finish_batch(result, t0)
+        return self._fetch_post_shot(result, out, t0)
 
-    def click(self, x, y, button="left", count=1, base_shot=None, out=None):
+    def click(self, x, y, button="left", count=1, base_shot=None, out=None,
+              settle_ms=None):
         return self.batch([{"op": "click", "x": x, "y": y, "button": button,
-                            "count": count}], base_shot, out)
+                            "count": count}], base_shot, out,
+                          settle_ms=settle_ms)
 
-    def key(self, chord, base_shot=None, out=None):
-        return self.batch([{"op": "key", "chord": chord}], base_shot, out)
+    def key(self, chord, base_shot=None, out=None, settle_ms=None):
+        return self.batch([{"op": "key", "chord": chord}], base_shot, out,
+                          settle_ms=settle_ms)
 
-    def type_text(self, text, base_shot=None, out=None):
-        return self.batch([{"op": "type", "text": text}], base_shot, out)
+    def type_text(self, text, base_shot=None, out=None, settle_ms=None):
+        return self.batch([{"op": "type", "text": text}], base_shot, out,
+                          settle_ms=settle_ms)
 
     # -- local tools ------------------------------------------------------------
     def aim(self, x, y, size=160):
@@ -832,16 +1133,18 @@ class Helper:
                 "dimensions": list(crop.size), "aim": [x, y],
                 "crosshair": [cx, cy], "shot_id": state["shot_id"]}
 
-    def bench(self, shots=3):
+    def bench(self, shots=3, keepalive=False):
         rows = []
         doc, dt = self._json_or_die("GET", "/v1/session/status")
         rows.append({"bench": "status", "http": 200,
                      "elapsed_s": round(dt, 3)})
+        if keepalive:
+            rows.append(self._bench_keepalive())
         for i in range(shots):
             # store_base=False: bench shots are acked/deleted and must not
-            # clobber the agent's chained base.
-            info = self.screenshot(out=f"/tmp/deskgw-bench-{i}.png",
-                                   store_base=False)
+            # clobber the agent's chained base. Server-Timing rides
+            # each screenshot row (server_timing field).
+            info = self.screenshot(store_base=False)
             rows.append({"bench": f"screenshot-{i}", **info})
             self._ack_quiet(info["shot_id"])
             os.unlink(info["path"])
@@ -852,6 +1155,34 @@ class Helper:
         self._ack_quiet(info["shot_id"])
         os.unlink(info["path"])
         return {"bench": rows}
+
+    def _bench_keepalive(self, n=10):
+        """10 status calls on one connection vs 10 on new ones (U6).
+        Decision rule: reused median <=0.25s plans a long-lived
+        process; otherwise the warm-connection idea is dropped.
+        Calls are paced under the gateway rate limit; pacing sleep
+        is outside the measured request time."""
+        def median(values):
+            values = sorted(values)
+            mid = len(values) // 2
+            return values[mid] if len(values) % 2 else \
+                (values[mid - 1] + values[mid]) / 2
+        reused, fresh = [], []
+        for i in range(n):
+            _s, _doc, dt = self.call_json("GET", "/v1/host/status")
+            reused.append(dt)
+            self.sleep(0.21)
+        for i in range(n):
+            _s, _doc, dt = self.call_json("GET", "/v1/host/status",
+                                          fresh=True)
+            fresh.append(dt)
+            self.sleep(0.21)
+        reused_median = round(median(reused), 3)
+        return {"bench": "keepalive", "calls": n,
+                "reused_median_s": reused_median,
+                "fresh_median_s": round(median(fresh), 3),
+                "decision": "plan_long_lived_process"
+                if reused_median <= 0.25 else "drop_warm_connection"}
 
     def stats(self):
         by_cmd = {}
@@ -927,6 +1258,9 @@ def build_parser():
     sub.add_parser("close")
     p = sub.add_parser("screenshot")
     p.add_argument("--region")
+    p.add_argument("--zoom",
+                   help="x,y,w,h lossless crop of the remembered base "
+                        "shot (api>=2, no capture)")
     p.add_argument("--out")
     p.add_argument("--no-open", action="store_true")
     p = sub.add_parser("batch")
@@ -934,6 +1268,7 @@ def build_parser():
     p.add_argument("--ops-file")
     p.add_argument("--base-shot")
     p.add_argument("--out")
+    p.add_argument("--settle-ms", type=int)
     p = sub.add_parser("click")
     p.add_argument("x", type=int)
     p.add_argument("y", type=int)
@@ -941,14 +1276,17 @@ def build_parser():
     p.add_argument("--count", type=int, default=1)
     p.add_argument("--base-shot")
     p.add_argument("--out")
+    p.add_argument("--settle-ms", type=int)
     p = sub.add_parser("key")
     p.add_argument("chord")
     p.add_argument("--base-shot")
     p.add_argument("--out")
+    p.add_argument("--settle-ms", type=int)
     p = sub.add_parser("type")
     p.add_argument("text")
     p.add_argument("--base-shot")
     p.add_argument("--out")
+    p.add_argument("--settle-ms", type=int)
     p = sub.add_parser("ack")
     p.add_argument("shot_id")
     p = sub.add_parser("aim")
@@ -957,6 +1295,9 @@ def build_parser():
     p.add_argument("--size", type=int, default=160)
     p = sub.add_parser("bench")
     p.add_argument("--shots", type=int, default=3)
+    p.add_argument("--keepalive", action="store_true",
+                   help="compare 10 status calls on one connection "
+                        "with 10 on new connections")
     sub.add_parser("stats")
     p = sub.add_parser("lr")
     lr = p.add_subparsers(dest="lr_cmd", required=True)
@@ -988,6 +1329,11 @@ def _dispatch(helper, a):
     if a.cmd == "close":
         return helper.close()
     if a.cmd == "screenshot":
+        if a.zoom and a.region:
+            raise HelperError("BAD_REGION",
+                              detail="--zoom and --region are exclusive")
+        if a.zoom:
+            return helper.zoom(parse_region(a.zoom), out=a.out)
         return helper.screenshot(
             region=parse_region(a.region) if a.region else None,
             out=a.out, auto_open=not a.no_open)
@@ -997,19 +1343,22 @@ def _dispatch(helper, a):
                 "BAD_OPS",
                 detail="batch needs exactly one of --ops / --ops-file")
         text = a.ops if a.ops else open(a.ops_file).read()
-        return helper.batch(json.loads(text), a.base_shot, a.out)
+        return helper.batch(json.loads(text), a.base_shot, a.out,
+                            settle_ms=a.settle_ms)
     if a.cmd == "click":
-        return helper.click(a.x, a.y, a.button, a.count, a.base_shot, a.out)
+        return helper.click(a.x, a.y, a.button, a.count, a.base_shot, a.out,
+                            settle_ms=a.settle_ms)
     if a.cmd == "key":
-        return helper.key(a.chord, a.base_shot, a.out)
+        return helper.key(a.chord, a.base_shot, a.out, settle_ms=a.settle_ms)
     if a.cmd == "type":
-        return helper.type_text(a.text, a.base_shot, a.out)
+        return helper.type_text(a.text, a.base_shot, a.out,
+                                settle_ms=a.settle_ms)
     if a.cmd == "ack":
         return helper.ack(a.shot_id)
     if a.cmd == "aim":
         return helper.aim(a.x, a.y, a.size)
     if a.cmd == "bench":
-        return helper.bench(a.shots)
+        return helper.bench(a.shots, keepalive=a.keepalive)
     if a.cmd == "stats":
         return helper.stats()
     if a.cmd == "lr":

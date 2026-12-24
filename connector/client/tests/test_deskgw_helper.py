@@ -30,6 +30,14 @@ def png_bytes(shade=200, size=(320, 200)):
     return buf.getvalue()
 
 
+def jpeg_bytes(shade=200, size=(320, 200)):
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", size, (shade, shade, shade)).save(buf, "JPEG",
+                                                       quality=70)
+    return buf.getvalue()
+
+
 class FakeGateway:
     """Minimal gateway semantics: shots pin (screen version, epoch); a
     batch whose base version/epoch is not current is STALE_VIEW and no
@@ -54,6 +62,11 @@ class FakeGateway:
         self.conn_error_all = False
         self.stale_then_new_lease_closed = False
         self.omit_lease_header = False
+        self.api = 1            # set 2 for U6 one-request flow
+        self.outcomes = {}      # batch_id -> outcome (api 2)
+        self.drop_batch_response = False
+        self.last_batch_body = None
+        self.captures = 0
 
     def _shot(self, region=None):
         self.counter += 1
@@ -66,7 +79,11 @@ class FakeGateway:
     def _json(self, code, doc):
         return code, {}, json.dumps(doc).encode(), 0.001
 
-    def __call__(self, method, path, body=None, timeout=60):
+    def _api_headers(self):
+        return {"x-deskgw-api": "2"} if self.api >= 2 else {}
+
+    def __call__(self, method, path, body=None, timeout=60,
+                 headers=None, fresh=False):
         self.requests.append((method, path))
         if self.conn_error_all:
             raise TransportError("ConnectionResetError")
@@ -74,10 +91,19 @@ class FakeGateway:
         if path == "/v1/session/status":
             return self._json(200, {"leases": {"leases": []}})
         if path == "/v1/host/status":
-            return self._json(200, {
-                "enabled": True, "state": self.state, "epoch": self.epoch,
-                "lease": {"mode": "control", "lease_id": self.lease_id,
-                          "seconds_remaining": 600}})
+            doc = {"enabled": True, "state": self.state,
+                   "epoch": self.epoch,
+                   "lease": {"mode": "control", "lease_id": self.lease_id,
+                             "seconds_remaining": 600}}
+            if self.api >= 2:
+                doc["api"] = 2
+            code, _h, raw, dt = self._json(200, doc)
+            return code, self._api_headers(), raw, dt
+        if path.startswith("/v1/host/batch/") and method == "GET":
+            outcome = self.outcomes.get(path.rsplit("/", 1)[1])
+            if outcome is None:
+                return self._json(404, {"error": "BATCH_NOT_FOUND"})
+            return self._json(200, outcome)
         if path == "/v1/host/session":
             if body.get("action") == "open":
                 self.opens += 1
@@ -91,17 +117,36 @@ class FakeGateway:
             self.state = "CLOSED"
             return self._json(200, {"state": "CLOSED", "epoch": self.epoch})
         if path == "/v1/host/screenshot" and method == "POST":
+            if body.get("of") is not None:
+                if self.api < 2:
+                    return self._json(400, {"error": "BAD_REQUEST"})
+                if body["of"] not in self.shots:
+                    return self._json(410, {"error": "SHOT_GONE"})
+                sid, data = self._shot(body.get("region"))
+                hdrs = {"x-shot-id": sid, "x-shot-sha256": "a" * 64,
+                        "x-session-epoch": str(self.epoch),
+                        **self._api_headers()}
+                if not self.omit_lease_header:
+                    hdrs["x-lease-id"] = self.lease_id
+                return 200, hdrs, data, 0.001
             if self.rate_screenshot:
                 self.rate_screenshot -= 1
                 return self._json(429, {"error": "RATE_LIMITED"})
             if self.state != "READY":
                 return self._json(409, {"error": "SESSION_NOT_READY"})
+            self.captures += 1
             sid, data = self._shot(body.get("region"))
-            headers = {"x-shot-id": sid, "x-shot-sha256": "a" * 64,
-                       "x-session-epoch": str(self.epoch)}
+            if self.api >= 2 and not body.get("region") \
+                    and (headers or {}).get("Accept") == "image/jpeg":
+                shade = 0 if self.black else 150 + (self.version % 8) * 10
+                data = jpeg_bytes(shade)
+            hdrs = {"x-shot-id": sid, "x-shot-sha256": "a" * 64,
+                    "x-session-epoch": str(self.epoch),
+                    "server-timing": "total;dur=1.0",
+                    **self._api_headers()}
             if not self.omit_lease_header:
-                headers["x-lease-id"] = self.lease_id
-            return 200, headers, data, 0.001
+                hdrs["x-lease-id"] = self.lease_id
+            return 200, hdrs, data, 0.001
         if path.startswith("/v1/host/screenshot/"):
             if self.fail_fetch:
                 self.fail_fetch -= 1
@@ -120,6 +165,7 @@ class FakeGateway:
             return self._json(200, {"ok": True})
         if path == "/v1/host/batch":
             self.batches += 1
+            self.last_batch_body = body
             if self.conn_error_batch:
                 raise TransportError("ConnectionResetError")
             if self.busy_batch:
@@ -143,12 +189,43 @@ class FakeGateway:
                     self.typed.append(op["text"])
             self.version += 1
             sid, _data = self._shot()
+            if self.api >= 2:
+                batch_id = body.get("batch_id")
+                if not batch_id:
+                    return self._json(400, {"error": "BAD_BATCH"})
+                if batch_id in self.outcomes:
+                    return self._json(409, {
+                        "error": "DUPLICATE_BATCH",
+                        "outcome": self.outcomes[batch_id]})
+                result = {"completed_ops": len(body["ops"]),
+                          "error": None, "shot_id": sid,
+                          "shot_sha256": "a" * 64, "epoch": self.epoch,
+                          "op_index": None,
+                          "op_ms": [1] * len(body["ops"]),
+                          "batch_id": batch_id}
+                self.outcomes[batch_id] = {
+                    "batch_id": batch_id, "state": "done",
+                    "completed_ops": len(body["ops"]), "error": None,
+                    "epoch": self.epoch, "op_index": None,
+                    "op_ms": [1] * len(body["ops"])}
+                if self.drop_batch_response:
+                    self.drop_batch_response = False
+                    raise TransportError("ConnectionResetError")
+                shade = 150 + (self.version % 8) * 10
+                hdrs = {"x-deskgw-result": json.dumps(result),
+                        "x-shot-id": sid,
+                        "x-session-epoch": str(self.epoch),
+                        "server-timing": "total;dur=1.0",
+                        **self._api_headers()}
+                if not self.omit_lease_header:
+                    hdrs["x-lease-id"] = self.lease_id
+                return 200, hdrs, jpeg_bytes(shade), 0.001
             code, _h, raw, dt = self._json(
                 200, {"completed_ops": len(body["ops"]),
                       "error": None, "shot_id": sid})
-            headers = {} if self.omit_lease_header else \
+            hdrs = {} if self.omit_lease_header else \
                 {"x-lease-id": self.lease_id}
-            return code, headers, raw, dt
+            return code, hdrs, raw, dt
         if path == "/v1/lr/status":
             return self._json(200, {"ok": True, "catalog": "test"})
         if path == "/v1/lr/search":
@@ -382,7 +459,7 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(oct(os.stat(store.path).st_mode)[-3:], "600")
         doc = json.loads(Path(store.path).read_text())
         self.assertEqual(set(doc), {"shot_id", "epoch", "image_path",
-                                    "opened_lease"})
+                                    "opened_lease", "api"})
         os.unlink(store.path)
         os.symlink("/tmp", store.path)
         with self.assertRaises(HelperError) as cm:
@@ -632,6 +709,152 @@ class U3ReviewFixesTest(unittest.TestCase):
             deskgw.parse_region("1500,900,200,200")  # past 1600x1000
         self.assertEqual(deskgw.parse_region("1200,900,400,100"),
                          [1200, 900, 400, 100])
+
+
+class U6OneRequestTest(unittest.TestCase):
+    """U6: api>=2 one-request JPEG/batch_id flow, outcome poll on a
+    lost response, api 1 fallback, zoom, bench keepalive."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="deskgw-u6-", dir="/tmp")
+        self.gw = FakeGateway()
+        self.gw.api = 2
+        self.sleeps = []
+        self.helper = Helper(
+            transport=self.gw,
+            state=StateStore(session="default", root=self.root),
+            sleep=self.sleeps.append)
+
+    def look(self):
+        return self.helper.screenshot()
+
+    def test_click_makes_exactly_one_request(self):
+        info = self.look()  # JPEG screenshot teaches api=2
+        self.assertEqual(info["format"], "jpeg")
+        self.assertTrue(info["path"].endswith(".jpg"))
+        self.assertEqual(info["dimensions"], [320, 200])
+        self.assertEqual(self.helper.state.load()["api"], 2)
+        before = len(self.gw.requests)
+        out = self.helper.click(5, 5)
+        self.assertEqual(len(self.gw.requests) - before, 1)
+        self.assertEqual(self.gw.requests[-1][1], "/v1/host/batch")
+        self.assertEqual(out["format"], "jpeg")
+        self.assertTrue(out["path"].endswith(".jpg"))
+        self.assertTrue(out["base_stored"])
+        self.assertEqual(len(self.gw.last_batch_body["batch_id"]), 32)
+        # Chained base is the inline post-shot: next action 1 request.
+        before = len(self.gw.requests)
+        self.helper.key("ctrl+l", settle_ms=0)
+        self.assertEqual(len(self.gw.requests) - before, 1)
+        self.assertEqual(self.gw.last_batch_body["settle_ms"], 0)
+
+    def test_dropped_response_polls_outcome_one_execution(self):
+        self.look()
+        self.gw.drop_batch_response = True
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(5, 5)
+        e = cm.exception
+        self.assertEqual(e.error, "CONNECTION_ERROR")
+        self.assertFalse(e.extra["outcome_unknown"])
+        self.assertTrue(e.extra["do_not_resend"])
+        self.assertEqual(e.extra["outcome"]["completed_ops"], 1)
+        self.assertEqual(e.extra["outcome"]["state"], "done")
+        self.assertEqual(self.gw.clicks, [(5, 5)])  # executed once
+        self.assertEqual(self.gw.batches, 1)        # never resent
+        paths = [p for _m, p in self.gw.requests]
+        self.assertTrue(any(p.startswith("/v1/host/batch/")
+                            for p in paths))        # outcome polled
+        self.assertIsNone(self.helper.state.load()["shot_id"])
+
+    def test_api1_gateway_still_works_two_requests(self):
+        self.gw.api = 1
+        info = self.look()
+        self.assertEqual(info["format"], "png")
+        before = len(self.gw.requests)
+        out = self.helper.click(5, 5)
+        self.assertEqual(len(self.gw.requests) - before, 2)
+        self.assertEqual(out["format"], "png")
+        self.assertNotIn("batch_id", self.gw.last_batch_body)
+
+    def test_zoom_crops_cached_base_no_capture(self):
+        self.look()
+        captures = self.gw.captures
+        out = self.helper.zoom([10, 10, 40, 30])
+        self.assertEqual(out["dimensions"], [40, 30])
+        self.assertEqual(out["format"], "png")
+        self.assertEqual(self.gw.captures, captures)
+        self.assertFalse(out["base_stored"])
+        # Base unchanged: click still chains in one request.
+        before = len(self.gw.requests)
+        self.helper.click(5, 5)
+        self.assertEqual(len(self.gw.requests) - before, 1)
+
+    def test_bench_keepalive_and_server_timings(self):
+        self.look()
+        out = self.helper.bench(shots=1, keepalive=True)
+        rows = {r["bench"]: r for r in out["bench"]}
+        self.assertIn("keepalive", rows)
+        self.assertEqual(rows["keepalive"]["calls"], 10)
+        self.assertIn(rows["keepalive"]["decision"],
+                      ("plan_long_lived_process", "drop_warm_connection"))
+        self.assertEqual(rows["screenshot-0"]["server_timing"],
+                         "total;dur=1.0")
+
+    def test_keepalive_transport_reuses_one_connection(self):
+        # Real http.client against a local HTTP/1.1 server: reused
+        # calls share one connection, fresh calls each open one, and
+        # a batch is never transparently retried.
+        import http.client as hc
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        connections = []
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _do(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            do_GET = _do
+            do_POST = _do
+        server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            transport = deskgw.HttpTransport()
+            transport._request_headers = lambda path, headers: {
+                "Content-Type": "application/json", **(headers or {})}
+
+            def new_connection(timeout):
+                connections.append(1)
+                return hc.HTTPConnection("127.0.0.1", port,
+                                         timeout=timeout)
+            transport._new_connection = new_connection
+            for _ in range(3):
+                status, _h, raw, _dt = transport(
+                    "GET", "/v1/host/status")
+                self.assertEqual(status, 200)
+            self.assertEqual(len(connections), 1)  # reused
+            transport("GET", "/v1/host/status", fresh=True)
+            transport("GET", "/v1/host/status", fresh=True)
+            self.assertEqual(len(connections), 3)  # fresh each time
+            transport.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 
 class InstallTest(unittest.TestCase):

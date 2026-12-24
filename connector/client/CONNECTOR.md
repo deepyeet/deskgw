@@ -48,8 +48,9 @@ that compared now with now and silently disabled the stale check.
 
 - State: `${XDG_RUNTIME_DIR:-/tmp}/deskgw-<uid>/<DESKGW_SESSION or
   "default">.json` (dir 0700, file 0600, symlinks refused). Fields: last
-  shot id, epoch, image path, `opened_lease`. Two agents must set different
-  `DESKGW_SESSION` values, or one agent's look becomes the other's base.
+  shot id, epoch, image path, `opened_lease`, gateway `api` version.
+  Two agents must set different `DESKGW_SESSION` values, or one agent's
+  look becomes the other's base.
 - No remembered shot: input commands fail `NO_BASE` and send nothing. Take a
   `screenshot` first. `--base-shot ID` overrides explicitly.
 - `STALE_VIEW`: nothing was clicked (`"input_delivered": false`). The
@@ -63,6 +64,23 @@ that compared now with now and silently disabled the stale check.
   input was delivered) all carry `"do_not_resend": true`. Replaying the
   same ops could re-deliver input that already ran. Look at a fresh
   shot and re-plan; a corrected batch is a new batch, not a resend.
+- **One request per action (api>=2, U5/U6).** The helper learns the
+  gateway api version from `host-status` (`"api": 2`) or the
+  `X-Deskgw-Api` response header and remembers it in state. Then a
+  full screenshot is a full-size JPEG (q70, same coordinate space,
+  never downscaled; region shots stay PNG) and `click`/`key`/`type`/
+  `batch` is ONE request: a random `batch_id`, settle (wait for the
+  UI to react, then 150ms quiet, `--settle-ms 0..3000`, default 800),
+  JPEG post-shot inline with the JSON result (`completed_ops`,
+  `error`, `op_index`, `op_ms`, `shot_id`) in the response. If that
+  response is lost, the helper polls `GET /v1/host/batch/<id>` and
+  reports the stored outcome (`"outcome"` in the payload,
+  `outcome_unknown: false`) — it never resends. A repeated `batch_id`
+  gateway-side is `409 DUPLICATE_BATCH` and never runs again. On an
+  api-1 gateway the U3 flow (batch + post-shot fetch, 2 requests) is
+  used unchanged. The transport reuses one `http.client` connection
+  per process; `bench --keepalive` measures reused vs fresh status
+  calls (reused median <=0.25s plans a long-lived process).
 - Region shots and black frames never become the base. A failed post-shot
   fetch clears the base (the screen may have changed unseen).
 - Automatic session open happens once per lease. A session already open
@@ -95,20 +113,23 @@ all output is one JSON object; exit nonzero on error.
 - `open` / `close` — explicit RDP session control; open is idempotent and
   keeps the chained base only if the epoch is unchanged. Close clears the
   base and does not reset the once-per-lease auto-open.
-- `screenshot [--region x,y,w,h] [--out /tmp/...] [--no-open]` — auto-opens
-  a closed session once per lease, re-shoots past a black first frame,
-  prints `shot_id`/`path`/`bytes`/`dimensions`/`base_stored`/`elapsed_s`.
-  Default path is a unique `/tmp/deskgw-host-*.png`, mode 0600. Delete after
-  use. Only while a host view/control lease is armed by the owner on the Pi
-  with `deskgwctl arm host`.
+- `screenshot [--region x,y,w,h] [--zoom x,y,w,h] [--out /tmp/...]
+  [--no-open]` — auto-opens a closed session once per lease, re-shoots
+  past a black first frame, prints `shot_id`/`path`/`bytes`/
+  `dimensions`/`format`/`server_timing`/`base_stored`/`elapsed_s`.
+  Default path is a unique `/tmp/deskgw-host-*.jpg` (api>=2) or `.png`,
+  mode 0600. Delete after use. Only while a host view/control lease is
+  armed by the owner on the Pi with `deskgwctl arm host`. `--zoom`
+  crops the remembered base shot gateway-side (`of`, api>=2): lossless
+  PNG, no capture, base unchanged; on api 1 use `aim`.
 - `batch --ops '[{...}]'` or `--ops-file FILE [--base-shot ID] [--out
-  /tmp/...]` — ops: `move/click/drag/scroll/type/key/wait_change/
-  wait_stable`. Click `button`/`count`, scroll `dx`/`dy`, and wait timeouts
-  default when omitted. Prints `completed_ops`/`error`/`shot_id`/`path` plus
-  per-stage timings. Prefer `--ops-file` for typed text (argv is visible in
-  `ps`).
+  /tmp/...] [--settle-ms N]` — ops: `move/click/drag/scroll/type/key/
+  wait_change/wait_stable`. Click `button`/`count`, scroll `dx`/`dy`, and
+  wait timeouts default when omitted. Prints `completed_ops`/`error`/
+  `op_index`/`op_ms`/`shot_id`/`path` plus per-stage timings. Prefer
+  `--ops-file` for typed text (argv is visible in `ps`).
 - `click X Y`, `key CHORD`, `type TEXT` — one-op batch conveniences on the
-  chained base (2 requests: batch + post-shot fetch). Chords use `esc` not
+  chained base (1 request on api>=2, 2 on api 1). Chords use `esc` not
   `escape` (alias accepted), e.g. `key ctrl+l`; invalid chords and control
   characters in typed text are rejected client-side before any input; the
   gateway validates the whole batch up front too (BAD_BATCH with detail +
@@ -118,8 +139,10 @@ all output is one JSON object; exit nonzero on error.
   click point before clicking.
 - `ack SHOT_ID` — delete a cached shot gateway-side; acking the remembered
   base clears it.
-- `bench [--shots N]` — status/screenshot/region latency; shots acked and
-  deleted, chained base untouched.
+- `bench [--shots N] [--keepalive]` — status/screenshot/region latency
+  with gateway `Server-Timing` per row; shots acked and deleted, chained
+  base untouched. `--keepalive` adds 10 status calls on one connection
+  vs 10 on new connections, with medians and the decision rule.
 - `stats` — p50/p95 elapsed per command from the trace.
 - `lr status|search [QUERY]|preview ID|plan ID SETTINGS.json|apply PLAN_ID|
   restore RECEIPT_ID|export ID...` — Lightroom through the same gateway and
@@ -138,4 +161,6 @@ until U13 deletes it; this helper is the host/LR path from U3 on.
 Measured 2026-12-24 (Hong Kong to Pi via tailnet serve): status ~0.50s,
 full 1600x1000 screenshot ~1.50s / 519KB, region 400x100 ~1.20s / 17KB.
 With chained bases an act-and-see cycle is 2 requests (batch + post-shot
-fetch), down from 4.
+fetch), down from 4. U5/U6 make it 1 request with a JPEG post-shot on
+api>=2; live re-measure (20 actions, `bench --keepalive`) is still owed
+against an owner-armed lease.
