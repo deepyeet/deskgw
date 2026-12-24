@@ -96,8 +96,15 @@ def validate_host_batch(doc,width,height):
     check_type_text), so validator and adapter cannot drift. A
     PolicyError for one op carries op_index; top-level failures do not.
     Messages are gateway-written and never echo typed text or chords."""
-    if not isinstance(doc,dict) or set(doc)!={"base_shot","ops"}:
-        raise PolicyError("host batch needs exactly base_shot+ops")
+    if not isinstance(doc,dict) or not {"base_shot","ops"}<=set(doc) \
+            or set(doc)-{"base_shot","ops","settle_ms","batch_id"}:
+        raise PolicyError("host batch needs base_shot+ops, optional settle_ms/batch_id")
+    if "settle_ms" in doc:
+        v=doc["settle_ms"]
+        if isinstance(v,bool) or not isinstance(v,int) or not 0<=v<=3000:
+            raise PolicyError("settle_ms must be int 0..3000")
+    if "batch_id" in doc and not re.fullmatch(r"[0-9a-f]{32}",str(doc["batch_id"])):
+        raise PolicyError("batch_id must be 32 lowercase hex")
     if not HOST_SHOT_RE.match(str(doc.get("base_shot",""))):
         raise PolicyError("bad base_shot")
     ops=doc.get("ops")

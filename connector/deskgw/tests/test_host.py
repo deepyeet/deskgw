@@ -1067,6 +1067,267 @@ class TestU1U2ReviewFixes(unittest.TestCase):
         self.assertTrue(gw.leases.active("host"))
 
 
+class TestOneRequestU5(unittest.TestCase):
+    """U5: Accept image/jpeg inline, settle, batch_id outcomes,
+    crop of cached frame, api:2. Old-style requests unchanged."""
+
+    def _api(self, gw, svc):
+        return LrApi(gw, HASH, lambda op, body, grant: (200, {"ok": True}),
+                     rate_limiter=RateLimiter(rate=1000, burst=1000),
+                     host=svc)
+
+    def _open(self, gw, svc, api):
+        gw.leases.arm("host", 30, "edit", mode="control")
+        code, _, _, _ = api.handle("POST", "/v1/host/session", AUTH,
+                                   b'{"action":"open"}')
+        self.assertEqual(code, 200)
+
+    def test_status_api2_and_old_style_png_byte_identical(self):
+        gw, svc, adapters, _ = make()
+        api = self._api(gw, svc)
+        code, _, body, _ = api.handle("GET", "/v1/host/status", AUTH)
+        self.assertEqual(json.loads(body)["api"], 2)
+        self._open(gw, svc, api)
+        code, ctype, body, hdr = api.handle(
+            "POST", "/v1/host/screenshot", AUTH, b"{}")
+        self.assertEqual((code, ctype), (200, "image/png"))
+        self.assertEqual(body, png())  # exact PNG bytes as before U5
+        self.assertEqual(hdr["X-Shot-Sha256"],
+                         hashlib.sha256(body).hexdigest())
+        self.assertEqual(hdr["X-Body-Sha256"], hdr["X-Shot-Sha256"])
+        # Old-style batch JSON: exactly the pre-U5 fields.
+        doc = {"base_shot": hdr["X-Shot-Id"],
+               "ops": [{"op": "move", "x": 5, "y": 5}]}
+        code, ctype, body, _ = api.handle(
+            "POST", "/v1/host/batch", AUTH, json.dumps(doc).encode())
+        self.assertEqual(set(json.loads(body)),
+                         {"completed_ops", "error", "shot_id",
+                          "shot_sha256", "epoch"})
+
+    def test_jpeg_screenshot_cached_and_batch_inline(self):
+        gw, svc, adapters, _ = make()
+        api = self._api(gw, svc)
+        self._open(gw, svc, api)
+        accept = {**AUTH, "Accept": "image/jpeg"}
+        code, ctype, body, hdr = api.handle(
+            "POST", "/v1/host/screenshot", accept, b"{}")
+        self.assertEqual((code, ctype), (200, "image/jpeg"))
+        self.assertTrue(body.startswith(b"\xff\xd8"))
+        from PIL import Image
+        self.assertEqual(Image.open(io.BytesIO(body)).size, (W, H))
+        # X-Shot-Sha256 = audited PNG; X-Body-Sha256 = JPEG bytes.
+        shot = svc.get_shot(hdr["X-Shot-Id"])
+        self.assertEqual(hdr["X-Shot-Sha256"], shot.sha256)
+        self.assertEqual(hdr["X-Body-Sha256"],
+                         hashlib.sha256(body).hexdigest())
+        self.assertNotEqual(hdr["X-Body-Sha256"], hdr["X-Shot-Sha256"])
+        # Cached-shot fetch transcodes too; region stays PNG.
+        code, ctype, _, _ = api.handle(
+            "GET", f"/v1/host/screenshot/{shot.shot_id}", accept)
+        self.assertEqual(ctype, "image/jpeg")
+        code, ctype, body, _ = api.handle(
+            "POST", "/v1/host/screenshot", accept,
+            json.dumps({"region": [0, 0, 40, 30]}).encode())
+        self.assertEqual(ctype, "image/png")
+        # Batch: one request, JPEG body + JSON result header.
+        doc = {"base_shot": shot.shot_id, "batch_id": "a" * 32,
+               "ops": [{"op": "click", "x": 5, "y": 5,
+                        "button": "left", "count": 1}]}
+        code, ctype, body, hdr = api.handle(
+            "POST", "/v1/host/batch", accept, json.dumps(doc).encode())
+        self.assertEqual((code, ctype), (200, "image/jpeg"))
+        result = json.loads(hdr["X-Deskgw-Result"])
+        self.assertEqual(result["completed_ops"], 1)
+        self.assertIsNone(result["error"])
+        self.assertIsNone(result["op_index"])
+        self.assertEqual(len(result["op_ms"]), 1)
+        self.assertEqual(result["batch_id"], "a" * 32)
+        self.assertEqual(hdr["X-Shot-Id"], result["shot_id"])
+        self.assertLessEqual(len(hdr["X-Deskgw-Result"].encode()), 4096)
+        # No post-shot (outcome unknown): JSON body as today.
+        adapters[0].fail_input = True
+        doc = {"base_shot": result["shot_id"],
+               "ops": [{"op": "move", "x": 5, "y": 5}]}
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, ctype, body, _ = api.handle(
+                "POST", "/v1/host/batch", accept, json.dumps(doc).encode())
+        self.assertEqual(ctype, "application/json")
+        self.assertEqual(json.loads(body)["error"], "OUTCOME_UNKNOWN")
+
+    def test_batch_id_duplicate_outcome_and_release_rules(self):
+        gw, svc, adapters, clock = make()
+        api = self._api(gw, svc)
+        self._open(gw, svc, api)
+        shot = svc.screenshot()
+        doc = {"base_shot": shot.shot_id, "batch_id": "b" * 32,
+               "settle_ms": 0,
+               "ops": [{"op": "move", "x": 5, "y": 5}]}
+        code, _, body, _ = api.handle("POST", "/v1/host/batch", AUTH,
+                                      json.dumps(doc).encode())
+        self.assertEqual(json.loads(body)["completed_ops"], 1)
+        moves = [c for c in adapters[0].calls if c[0] == "move"]
+        # Repeated id: 409 + stored outcome, never runs again.
+        code, _, body, _ = api.handle("POST", "/v1/host/batch", AUTH,
+                                      json.dumps(doc).encode())
+        out = json.loads(body)
+        self.assertEqual((code, out["error"]), (409, "DUPLICATE_BATCH"))
+        self.assertEqual(out["outcome"]["completed_ops"], 1)
+        self.assertEqual(out["outcome"]["state"], "done")
+        self.assertNotIn("shot_id", out["outcome"])  # codes/counts only
+        self.assertEqual([c for c in adapters[0].calls if c[0] == "move"],
+                         moves)
+        # Outcome readable bearer-only after the lease ends.
+        gw.leases.revoke_host("test")
+        code, _, body, _ = api.handle("GET", "/v1/host/batch/" + "b" * 32,
+                                      AUTH)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["completed_ops"], 1)
+        code, _, _, _ = api.handle("GET", "/v1/host/batch/" + "c" * 32,
+                                   AUTH)
+        self.assertEqual(code, 404)
+        # 10-minute expiry.
+        clock.t += 601
+        code, _, _, _ = api.handle("GET", "/v1/host/batch/" + "b" * 32,
+                                   AUTH)
+        self.assertEqual(code, 404)
+
+    def test_batch_id_refused_before_intent_releases_id(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc, mode="control")
+        shot = svc.screenshot()
+        adapters[0].change_screen((255, 255, 255))  # stale base
+        doc = {"base_shot": shot.shot_id, "batch_id": "d" * 32,
+               "settle_ms": 0, "ops": [{"op": "move", "x": 5, "y": 5}]}
+        with self.assertRaises(HostError) as cm:
+            svc.batch(doc)
+        self.assertEqual(cm.exception.code, "STALE_VIEW")
+        self.assertIsNone(svc.batch_outcome("d" * 32))  # released
+        # Same id with a fresh base runs (nothing ran before).
+        fresh = svc.screenshot()
+        out = svc.batch({**doc, "base_shot": fresh.shot_id})
+        self.assertEqual(out["completed_ops"], 1)
+        # Bad settle/batch_id shapes are BAD_BATCH.
+        for bad in ({"settle_ms": 3001}, {"settle_ms": True},
+                    {"batch_id": "xyz"}, {"batch_id": "A" * 32}):
+            with self.assertRaises(HostError) as cm:
+                svc.batch({"base_shot": fresh.shot_id,
+                           "ops": [{"op": "move", "x": 1, "y": 1}], **bad})
+            self.assertEqual(cm.exception.code, "BAD_BATCH", msg=str(bad))
+
+    def test_batch_id_concurrent_duplicate_runs_once(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc, mode="control")
+        shot = svc.screenshot()
+        entered, release = threading.Event(), threading.Event()
+        orig_move = adapters[0].move
+
+        def blocking_move(x, y):
+            entered.set()
+            release.wait(timeout=5)
+            orig_move(x, y)
+        adapters[0].move = blocking_move
+        doc = {"base_shot": shot.shot_id, "batch_id": "e" * 32,
+               "settle_ms": 0, "ops": [{"op": "move", "x": 5, "y": 5}]}
+        results = {}
+        t = threading.Thread(
+            target=lambda: results.setdefault("first", svc.batch(doc)))
+        t.start()
+        self.assertTrue(entered.wait(timeout=5))
+        with self.assertRaises(HostError) as cm:
+            svc.batch(doc)
+        self.assertEqual(cm.exception.code, "DUPLICATE_BATCH")
+        self.assertEqual(cm.exception.outcome["state"], "running")
+        self.assertEqual(svc.batch_outcome("e" * 32)["state"], "running")
+        release.set()
+        t.join(timeout=5)
+        self.assertEqual(results["first"]["completed_ops"], 1)
+        self.assertEqual(len([c for c in adapters[0].calls
+                              if c[0] == "move"]), 1)
+        self.assertEqual(svc.batch_outcome("e" * 32)["state"], "done")
+
+    def test_batch_outcome_last_16(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc, mode="control")
+        shot = svc.screenshot()
+        for i in range(17):
+            out = svc.batch({"base_shot": shot.shot_id,
+                             "batch_id": f"{i:032x}", "settle_ms": 0,
+                             "ops": [{"op": "move", "x": 5, "y": 5}]})
+            shot = svc.get_shot(out["shot_id"])
+        self.assertIsNone(svc.batch_outcome(f"{0:032x}"))  # evicted
+        self.assertIsNotNone(svc.batch_outcome(f"{16:032x}"))
+
+    def test_settle_waits_for_reaction_visible_in_post_shot(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc, mode="control")
+        shot = svc.screenshot()
+        reacted = []
+
+        def on_wait(after):
+            if not reacted:  # UI reacts during the settle wait
+                reacted.append(True)
+                adapters[0].change_screen((255, 0, 0))
+        adapters[0].on_wait = on_wait
+        out = svc.batch({"base_shot": shot.shot_id, "settle_ms": 800,
+                         "ops": [{"op": "click", "x": 5, "y": 5,
+                                  "button": "left", "count": 1}]})
+        self.assertEqual(out["completed_ops"], 1)
+        self.assertEqual(svc.get_shot(out["shot_id"]).data,
+                         png((255, 0, 0)))
+        # settle_ms=0: no wait, post-shot is the pre-reaction frame.
+        adapters[0].color = (64, 128, 192)
+        adapters[0].frame_seq += 1
+        shot = svc.screenshot()
+        reacted.clear()
+        out = svc.batch({"base_shot": shot.shot_id, "settle_ms": 0,
+                         "ops": [{"op": "click", "x": 5, "y": 5,
+                                  "button": "left", "count": 1}]})
+        self.assertEqual(reacted, [])
+        self.assertEqual(svc.get_shot(out["shot_id"]).data, png())
+
+    def test_crop_of_cached_frame_no_capture(self):
+        gw, svc, adapters, _ = make()
+        api = self._api(gw, svc)
+        self._open(gw, svc, api)
+        shot = svc.screenshot()
+        captures = adapters[0].captures
+        code, ctype, body, hdr = api.handle(
+            "POST", "/v1/host/screenshot", {**AUTH, "Accept": "image/jpeg"},
+            json.dumps({"region": [10, 10, 40, 30],
+                        "of": shot.shot_id}).encode())
+        self.assertEqual((code, ctype), (200, "image/png"))  # region=PNG
+        from desklib.imaging import png_size
+        self.assertEqual(png_size(body), (40, 30))
+        self.assertEqual(adapters[0].captures, captures)  # no capture
+        # Unknown / region-source / bad region refused.
+        for doc, want in (({"region": [0, 0, 10, 10],
+                            "of": "s_host_" + "0" * 32}, 410),
+                          ({"region": [0, 0, 10, 10],
+                            "of": hdr["X-Shot-Id"]}, 400),
+                          ({"region": [W - 1, 0, 40, 30],
+                            "of": shot.shot_id}, 400)):
+            code, _, _, _ = api.handle(
+                "POST", "/v1/host/screenshot", AUTH,
+                json.dumps(doc).encode())
+            self.assertEqual(code, want, msg=str(doc))
+
+    def test_twenty_ops_result_header_fits(self):
+        gw, svc, adapters, _ = make()
+        api = self._api(gw, svc)
+        self._open(gw, svc, api)
+        shot = svc.screenshot()
+        doc = {"base_shot": shot.shot_id, "batch_id": "f" * 32,
+               "settle_ms": 0,
+               "ops": [{"op": "move", "x": i, "y": i} for i in range(20)]}
+        code, ctype, _, hdr = api.handle(
+            "POST", "/v1/host/batch", {**AUTH, "Accept": "image/jpeg"},
+            json.dumps(doc).encode())
+        self.assertEqual((code, ctype), (200, "image/jpeg"))
+        result = json.loads(hdr["X-Deskgw-Result"])
+        self.assertEqual(len(result["op_ms"]), 20)
+        self.assertLessEqual(len(hdr["X-Deskgw-Result"].encode()), 4096)
+
+
 class TestCtlHost(unittest.TestCase):
     def test_ctl_arm_control_revoke_host(self):
         gw, svc, _, _ = make()

@@ -267,7 +267,7 @@ class LrApi:
         if len(body) > MAX_BODY:
             return self._json(413, {"error": "BODY_TOO_LARGE"})
         if path.startswith("/v1/host/"):
-            return self._host(method, path, body)
+            return self._host(method, path, body, headers)
         # session status only; arming is ctl-only, never HTTP
         if path == "/v1/session/status" and method == "GET":
             return self._json(200, {"leases": self.gw.leases.status()})
@@ -327,7 +327,16 @@ class LrApi:
     def _host_json(code, obj):
         return code, "application/json", _canon(obj), {"Cache-Control": "no-store"}
 
-    def _host(self, method, path, body):
+    @staticmethod
+    def _accepts_jpeg(headers):
+        for token in (headers.get("accept") or "").split(","):
+            parts = [p.strip() for p in token.split(";")]
+            if parts and parts[0].lower() == "image/jpeg" \
+                    and "q=0" not in parts[1:]:
+                return True
+        return False
+
+    def _host(self, method, path, body, headers=None):
         """Leased host responses carry lease + Server-Timing headers
         (U2). The lease snapshot is taken AFTER dispatch (review):
         a batch that revoked the lease (OUTCOME_UNKNOWN, connect
@@ -342,7 +351,7 @@ class LrApi:
         started = time.monotonic()
         try:
             code, ctype, data, headers = self._host_dispatch(
-                method, path, body)
+                method, path, body, self._accepts_jpeg(headers or {}))
         finally:
             timing = self.host.end_timing() if self.host is not None \
                 else {"lock": 0.0, "capture": 0.0, "decode": 0.0,
@@ -350,6 +359,7 @@ class LrApi:
             total_ms = (time.monotonic() - started) * 1000.0
         headers = dict(headers)
         if self.host is not None:
+            headers["X-Deskgw-Api"] = "2"
             headers["Server-Timing"] = (
                 f"lock;dur={timing['lock']:.1f}, "
                 f"capture;dur={timing['capture']:.1f}, "
@@ -371,7 +381,18 @@ class LrApi:
             headers["X-Lease-Id"] = str(lease.get("lease_id") or "")
         return code, ctype, data, headers
 
-    def _host_dispatch(self, method, path, body):
+    def _host_dispatch(self, method, path, body, accept_jpeg=False):
+        # Batch outcome (U5): bearer only (auth already done), no
+        # lease -- readable after the lease ends mid-batch. Codes
+        # and counts only, no image.
+        m = re.fullmatch(r"/v1/host/batch/([0-9a-f]{32})", path)
+        if m and method == "GET":
+            outcome = self.host.batch_outcome(m.group(1)) \
+                if self.host is not None else None
+            if outcome is None:
+                return self._host_json(404, {"error": "BATCH_NOT_FOUND",
+                                             "reason": "UNKNOWN"})
+            return self._host_json(200, outcome)
         if self.host is None or not self.host.enabled:
             # Status still answers (bearer only) so the agent can tell
             # "host disabled" from "gateway down"; everything else refuses.
@@ -385,7 +406,7 @@ class LrApi:
                               else health_of([{
                                   "name": "host_config", "ok": False,
                                   "reason": "HOST_DISABLED"}]),
-                    "lease": None})
+                    "api": 2, "lease": None})
             return self._host_json(403, {"error": "HOST_DISABLED",
                                          "reason": "UNKNOWN"})
         try:
@@ -404,18 +425,47 @@ class LrApi:
                     else self.host.session_close()
                 return self._host_json(200, out)
             if path == "/v1/host/screenshot" and method == "POST":
-                if set(doc) - {"region"}:
+                if set(doc) - {"region", "of"}:
                     return self._host_json(400, {"error": "BAD_REQUEST", "reason": "UNKNOWN"})
-                return self._shot_response(self.host.screenshot(doc.get("region")))
+                shot = self.host.screenshot(doc.get("region"),
+                                            of=doc.get("of"))
+                # Region shots are always PNG (lossless crop); a
+                # full frame transcodes only on Accept: image/jpeg.
+                return self._shot_response(
+                    shot, jpeg=accept_jpeg and shot.region is None)
             m = re.fullmatch(r"/v1/host/screenshot/(s_host_[0-9a-f]{32})", path)
             if m and method == "GET":
-                return self._shot_response(self.host.get_shot(m.group(1)))
+                shot = self.host.get_shot(m.group(1))
+                return self._shot_response(
+                    shot, jpeg=accept_jpeg and shot.region is None)
             if path == "/v1/host/ack" and method == "POST":
                 if set(doc) != {"shot_id"} or not isinstance(doc["shot_id"], str):
                     return self._host_json(400, {"error": "BAD_REQUEST", "reason": "UNKNOWN"})
                 return self._host_json(200, self.host.ack(doc["shot_id"]))
             if path == "/v1/host/batch" and method == "POST":
-                return self._host_json(200, self.host.batch(doc))
+                result = self.host.batch(doc, detail=accept_jpeg)
+                if accept_jpeg and result.get("shot_id"):
+                    shot = self.host.shot_for_result(result["shot_id"])
+                    if shot is not None:
+                        try:
+                            jpeg = self.host.jpeg_of_shot(shot)
+                        except HostError:
+                            jpeg = None  # input ran; JSON result stands
+                        if jpeg is not None:
+                            header = json.dumps(
+                                result, sort_keys=True,
+                                separators=(",", ":"),
+                                ensure_ascii=True)
+                            if len(header.encode()) <= 4096:
+                                return 200, "image/jpeg", jpeg, {
+                                    "Cache-Control": "no-store",
+                                    "X-Deskgw-Result": header,
+                                    "X-Shot-Id": shot.shot_id,
+                                    "X-Shot-Sha256": shot.sha256,
+                                    "X-Body-Sha256": hashlib.sha256(
+                                        jpeg).hexdigest(),
+                                    "X-Session-Epoch": str(shot.epoch)}
+                return self._host_json(200, result)
             return self._host_json(404, {"error": "UNKNOWN_OP", "reason": "UNKNOWN"})
         except HostError as e:
             # HTTP error body is {error, reason} (U2): reason is a fixed
@@ -430,16 +480,26 @@ class LrApi:
                 body["detail"] = e.detail[:200]
             if e.code == "BAD_BATCH":
                 body["op_index"] = e.op_index
+            if e.code == "DUPLICATE_BATCH" and e.outcome is not None:
+                body["outcome"] = e.outcome
             return self._host_json(e.status, body)
         except PolicyError:
             return self._host_json(403, {"error": "POLICY_DENIED",
                                          "reason": "UNKNOWN"})
 
-    @staticmethod
-    def _shot_response(shot):
-        return 200, "image/png", shot.data, {
+    def _shot_response(self, shot, jpeg=False):
+        # X-Shot-Sha256 is always the audited PNG hash (the stale
+        # check's frame); X-Body-Sha256 covers the bytes sent (U5).
+        if jpeg:
+            data = self.host.jpeg_of_shot(shot)
+            ctype = "image/jpeg"
+        else:
+            data, ctype = shot.data, "image/png"
+        return 200, ctype, data, {
             "Cache-Control": "no-store", "X-Shot-Id": shot.shot_id,
-            "X-Shot-Sha256": shot.sha256, "X-Session-Epoch": str(shot.epoch)}
+            "X-Shot-Sha256": shot.sha256,
+            "X-Body-Sha256": hashlib.sha256(data).hexdigest(),
+            "X-Session-Epoch": str(shot.epoch)}
 
     # -- owner live view / STOP (separate auth; bearer never valid here) --
     def _owner(self, method, path, headers, body, peer):
@@ -538,6 +598,8 @@ def make_server(api, host, port):
         raise PolicyError("bad port")
 
     class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, *a):
             pass
 

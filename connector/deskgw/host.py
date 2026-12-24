@@ -36,6 +36,10 @@ MAX_CACHE_BYTES = 32 << 20
 BATCH_DEADLINE_S = 60
 CONNECT_TIMEOUT_S = 30
 MAX_CONNECT_FAILURES = 3
+API_VERSION = 2  # U5: JPEG inline, settle, batch_id outcomes
+BATCH_OUTCOME_MAX = 16
+BATCH_OUTCOME_TTL_S = 600
+DEFAULT_SETTLE_MS = 800
 STALE_PATCH = 64
 STALE_FRACTION = 0.05
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -45,10 +49,11 @@ class HostError(Exception):
     """HTTP-mappable host failure: (status, error_code)."""
 
     def __init__(self, status, code, detail="", op_index=None,
-                 reason="UNKNOWN"):
+                 reason="UNKNOWN", outcome=None):
         super().__init__(detail or code)
         self.status, self.code, self.detail = status, code, detail
         self.op_index = op_index
+        self.outcome = outcome  # DUPLICATE_BATCH stored outcome (U5)
         # U2: fixed reason code, the only failure detail HTTP may show.
         # detail itself may carry adapter text: stderr/ctl only.
         self.reason = reason
@@ -378,6 +383,10 @@ class HostService:
         # Frame the store held before the most recent input op in the
         # current batch: wait_change's reference (probe A).
         self._last_input_frame = None
+        # U5 batch_id outcomes: RAM only, last 16, 10 minutes.
+        # batch_id -> {state: reserved|done, outcome, expires}
+        self._batch_outcomes = {}
+        self._batch_outcomes_lock = threading.Lock()
         self._op_lock = threading.Lock()
         self._cancel = threading.Event()
         # _state_lock + _gen linearize STOP/teardown against connect,
@@ -603,7 +612,7 @@ class HostService:
         out = {"enabled": self.enabled, "state": sess["state"],
                "epoch": sess["epoch"], "killed": self.gw.leases.killed,
                "version": self.version, "health": self.health,
-               "lease": None}
+               "api": API_VERSION, "lease": None}
         if lease is not None:
             out["lease"] = {"mode": lease.get("mode"),
                             "lease_id": lease.get("lease_id"),
@@ -839,9 +848,11 @@ class HostService:
             and self._adapter is adapter)
 
     # -- screenshots ----------------------------------------------------------
-    def screenshot(self, region=None):
+    def screenshot(self, region=None, of=None):
         self._require_enabled()
         lease = self._require_lease("view")
+        if of is not None:
+            return self._crop_cached(lease, region, of)
         sess = self._require_ready()
         # Wait up to 2s for the op lock before BUSY (U4): live view
         # holding it briefly must not fail the agent's look.
@@ -852,6 +863,89 @@ class HostService:
             return self._screenshot_locked(lease, sess, region)
         finally:
             self._op_lock.release()
+
+    def _crop_cached(self, lease, region, of):
+        """Lossless crop of a cached full frame (U5 `of`): no capture,
+        coordinates in full-frame space. The source must be a cached
+        full-size shot of the current epoch; the crop is audited and
+        cached like any region shot. No region = the cached shot
+        itself (same as GET cached-shot)."""
+        if not isinstance(of, str) or not re.fullmatch(
+                r"s_host_[0-9a-f]{32}", of):
+            raise HostError(400, "BAD_REGION", "bad of shot_id")
+        source = self.cache.get(of)
+        epoch = self.gw.sessions.get("host")["epoch"]
+        if source is None or source.epoch != epoch:
+            raise HostError(410, "SHOT_GONE")
+        if region is None:
+            return source
+        if source.region is not None:
+            raise HostError(400, "BAD_REGION",
+                            "of shot is a region; crop a full frame")
+        try:
+            from desklib.imaging import (ImagingUnavailable, crop_png,
+                                         validate_region)
+        except ImportError as e:
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            "imaging import failed",
+                            reason=reason_for_error(e)) from None
+        try:
+            region = validate_region(region, self.cfg.width, self.cfg.height)
+        except Exception as e:
+            if type(e).__name__ != "PolicyError":
+                raise
+            raise HostError(400, "BAD_REGION", str(e)) from None
+        try:
+            with self._timed("encode"):
+                data = crop_png(source.data, region)
+        except ImagingUnavailable as e:
+            if reason_for_error(e) != "PILLOW_MISSING":
+                self.cache.delete(source.shot_id)
+            raise HostError(501, "REGION_UNAVAILABLE",
+                            reason=reason_for_error(e)) from None
+        if not self._lease_current(lease["lease_id"]):
+            raise HostError(403, "LEASE_REQUIRED")
+        shot = self.cache.make(data, epoch, region, region[2], region[3],
+                               frame_number=source.frame_number)
+        self.gw.audit.append("screenshot", {
+            "shot_id": shot.shot_id, "sha256": shot.sha256,
+            "bytes": len(data), "region": list(region),
+            "epoch": epoch, "lease_id": lease["lease_id"]})
+        with self._state_lock:
+            if self.gw.sessions.get("host")["epoch"] != epoch \
+                    or self.cache.get(source.shot_id) is None:
+                raise HostError(410, "SHOT_GONE")
+            self.cache.store(shot)
+        return shot
+
+    def jpeg_of_shot(self, shot):
+        """Full-size JPEG q70 transcode of a cached PNG shot (U5).
+        The shot's audited PNG and its hash are untouched; callers
+        hash the JPEG separately as X-Body-Sha256."""
+        try:
+            from desklib.imaging import ImagingUnavailable, jpeg_frame
+        except ImportError as e:
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            "imaging import failed",
+                            reason=reason_for_error(e)) from None
+        try:
+            with self._timed("encode"):
+                return jpeg_frame(shot.data, max_width=None, quality=70)
+        except ImagingUnavailable as e:
+            raise HostError(502, "FRAME_UNREADABLE",
+                            reason=reason_for_error(e)) from None
+
+    def shot_for_result(self, shot_id):
+        """Cached shot by id without a lease check, for rendering a
+        batch result the caller already earned; None if evicted or
+        the lease ending cleared the cache."""
+        if not shot_id:
+            return None
+        shot = self.cache.get(shot_id)
+        if shot is None or shot.epoch != \
+                self.gw.sessions.get("host")["epoch"]:
+            return None
+        return shot
 
     def _screenshot_locked(self, lease, sess, region):
         try:
@@ -946,10 +1040,75 @@ class HostService:
         return {"acked": 1 if self.cache.delete(shot_id) else 0}
 
     # -- batch ------------------------------------------------------------------
-    def batch(self, doc):
+    def _prune_outcomes_locked(self):
+        now = self.clock()
+        for bid in [b for b, v in self._batch_outcomes.items()
+                    if v["state"] == "done" and now >= v["expires"]]:
+            del self._batch_outcomes[bid]
+        while len(self._batch_outcomes) >= BATCH_OUTCOME_MAX:
+            done = [b for b, v in self._batch_outcomes.items()
+                    if v["state"] == "done"]
+            if not done:
+                break
+            del self._batch_outcomes[done[0]]
+
+    def _reserve_batch_id(self, batch_id):
+        """Reserve before the op lock (U5): a repeated id never runs
+        again, concurrent or after the fact. Returns the stored
+        public outcome via DUPLICATE_BATCH; a still-running batch
+        reports state=running. Released only if the batch is refused
+        before its intent audit (nothing ran, retry may proceed)."""
+        with self._batch_outcomes_lock:
+            self._prune_outcomes_locked()
+            existing = self._batch_outcomes.get(batch_id)
+            if existing is not None:
+                outcome = existing["outcome"] or {
+                    "batch_id": batch_id, "state": "running",
+                    "completed_ops": None, "error": None}
+                raise HostError(409, "DUPLICATE_BATCH", outcome=outcome)
+            if len(self._batch_outcomes) >= BATCH_OUTCOME_MAX:
+                raise HostError(409, "BUSY")
+            self._batch_outcomes[batch_id] = {
+                "state": "reserved", "outcome": None,
+                "expires": self.clock() + BATCH_OUTCOME_TTL_S}
+
+    def _release_batch_id(self, batch_id):
+        if batch_id:
+            with self._batch_outcomes_lock:
+                entry = self._batch_outcomes.get(batch_id)
+                if entry is not None and entry["state"] == "reserved":
+                    del self._batch_outcomes[batch_id]
+
+    def _store_batch_outcome(self, batch_id, result):
+        """Public outcome: codes and counts, no image, no shot id
+        (fetching a shot still needs a lease). Readable bearer-only
+        for 10 minutes, including after the lease ends mid-batch."""
+        if not batch_id:
+            return
+        outcome = {"batch_id": batch_id, "state": "done",
+                   "completed_ops": result["completed_ops"],
+                   "error": result["error"], "epoch": result["epoch"],
+                   "op_index": result.get("op_index"),
+                   "op_ms": result.get("op_ms", [])}
+        with self._batch_outcomes_lock:
+            self._batch_outcomes[batch_id] = {
+                "state": "done", "outcome": outcome,
+                "expires": self.clock() + BATCH_OUTCOME_TTL_S}
+            self._prune_outcomes_locked()
+
+    def batch_outcome(self, batch_id):
+        with self._batch_outcomes_lock:
+            self._prune_outcomes_locked()
+            entry = self._batch_outcomes.get(batch_id)
+            if entry is None:
+                return None
+            if entry["state"] == "reserved":
+                return {"batch_id": batch_id, "state": "running",
+                        "completed_ops": None, "error": None}
+            return dict(entry["outcome"])
+
+    def batch(self, doc, detail=False):
         self._require_enabled()
-        lease = self._require_lease("control")
-        sess = self._require_ready()
         try:
             from desklib.batch import validate_host_batch
         except ImportError as e:
@@ -963,14 +1122,39 @@ class HostService:
                 raise
             raise HostError(400, "BAD_BATCH", str(e),
                             op_index=getattr(e, "op_index", None)) from None
-        self._require_imaging()
-        if not self._acquire_op_lock(timeout=2.0):
-            raise HostError(409, "BUSY")
+        batch_id = doc.get("batch_id")
+        # New-style requests (batch_id/settle_ms/Accept: image/jpeg)
+        # get op_index/op_ms in the result; old-style batch JSON is
+        # byte-identical to before U5.
+        detail = detail or batch_id is not None or "settle_ms" in doc
+        ctx = {"intent": False, "result": None}
+        if batch_id:
+            self._reserve_batch_id(batch_id)
         try:
-            self._recheck_after_lock(lease, sess)
-            return self._batch_locked(doc, lease, sess)
+            lease = self._require_lease("control")
+            sess = self._require_ready()
+            self._require_imaging()
+            if not self._acquire_op_lock(timeout=2.0):
+                raise HostError(409, "BUSY")
+            try:
+                self._recheck_after_lock(lease, sess)
+                return self._batch_locked(doc, lease, sess, ctx, detail)
+            finally:
+                self._op_lock.release()
+        except BaseException:
+            if batch_id and not ctx["intent"]:
+                self._release_batch_id(batch_id)
+            raise
         finally:
-            self._op_lock.release()
+            if batch_id and ctx["intent"]:
+                # Even if the outcome audit raised after input ran,
+                # the stored outcome must answer a later poll.
+                self._store_batch_outcome(batch_id, ctx["result"] or {
+                    "completed_ops": ctx.get("completed_ops", 0),
+                    "error": ctx.get("error") or "OUTCOME_UNKNOWN",
+                    "epoch": ctx.get("epoch", 0),
+                    "op_index": ctx.get("op_index"),
+                    "op_ms": ctx.get("op_ms", [])})
 
     def _stale_check(self, doc, sess, gen=None, adapter=None):
         """Stale-view guard (U4 rules): equal frame numbers pass with
@@ -1052,7 +1236,61 @@ class HostService:
                             reason=reason_for_error(e)) from None
         return base
 
-    def _batch_locked(self, doc, lease, sess):
+    def _settle(self, settle_ms, gen, adapter, lease):
+        """Settle before the post-shot (U5): wait up to 300ms for a
+        frame newer than the one held when settling starts, then
+        until 150ms with no newer frame, never past settle_ms.
+        Returns an error code if STOP/session-loss/lease-end cut it
+        short (input already ran; the outcome must still return),
+        else None. No frame number = cannot settle, post-shot now."""
+        if settle_ms <= 0:
+            return None
+        frame_number = getattr(adapter, "frame_number", None)
+        try:
+            current = frame_number() if frame_number else None
+        except Exception:
+            current = None
+        if not isinstance(current, int) or isinstance(current, bool):
+            return None
+        # Monotonic, not the lease clock: settle is a real-time
+        # wait, and a frozen/injected clock must not spin it forever
+        # against an adapter that answers instantly.
+        start = time.monotonic()
+        deadline = start + settle_ms / 1000.0
+        first_deadline = min(deadline, start + 0.300)
+        last_change = start
+        seen_new = False
+        for _ in range(200):
+            now = time.monotonic()
+            if self._cancel.is_set() or self.gw.leases.killed:
+                return "STOPPED"
+            if not self._lease_current(lease["lease_id"]):
+                return "LEASE_EXPIRED"
+            if seen_new and now - last_change >= 0.150:
+                return None
+            if not seen_new and now >= first_deadline:
+                return None  # 300ms with no new frame is already quiet
+            if now >= deadline:
+                return None
+            limit = first_deadline if not seen_new else min(
+                deadline, last_change + 0.150)
+            slice_ms = max(1.0, (limit - now) * 1000)
+            wait_started = time.monotonic()
+            try:
+                number = self._wait_slice(adapter, current, slice_ms, gen)
+            except HostError as e:
+                return e.code
+            if number is not None and number > current:
+                current = number
+                seen_new = True
+                last_change = time.monotonic()
+                if last_change - wait_started < 0.005:
+                    # Instant newer frame every call (fake/buggy
+                    # adapter): pace instead of spinning children.
+                    time.sleep(0.01)
+        return None
+
+    def _batch_locked(self, doc, lease, sess, ctx=None, detail=False):
         from desklib.adapter import PolicyError as AdapterPolicyError
         from desklib.batch import redacted_batch_summary
         from desklib.imaging import ImagingUnavailable
@@ -1060,14 +1298,22 @@ class HostService:
         self._last_input_frame = None
         base = self._stale_check(doc, sess, gen, adapter)  # zero input if stale
         # Intent audit BEFORE any input; failure is fail-closed.
-        self.gw.audit.append("batch_intent", {
-            "ops": redacted_batch_summary(doc), "base_shot": base.shot_id,
-            "base_sha256": base.sha256, "epoch": sess["epoch"],
-            "lease_id": lease["lease_id"]})
+        intent = {"ops": redacted_batch_summary(doc),
+                  "base_shot": base.shot_id,
+                  "base_sha256": base.sha256, "epoch": sess["epoch"],
+                  "lease_id": lease["lease_id"]}
+        if doc.get("batch_id"):
+            intent["batch_id"] = doc["batch_id"]
+        self.gw.audit.append("batch_intent", intent)
+        if ctx is not None:
+            ctx.update(intent=True, epoch=sess["epoch"])
         started = self.clock()
         deadline = started + BATCH_DEADLINE_S
         completed, error = 0, None
-        for op in doc["ops"]:
+        op_index, op_ms = None, []
+        attempted = False
+        for index, op in enumerate(doc["ops"]):
+            attempted = False
             if self._cancel.is_set() or self.gw.leases.killed:
                 error = "STOPPED"
                 break
@@ -1089,6 +1335,8 @@ class HostService:
                             "type", "key"):
                 # wait_change's reference: frame held before this input.
                 self._last_input_frame = self.frames.peek()
+            op_started = time.monotonic()
+            attempted = True
             try:
                 self._run_op(op, deadline, gen, adapter, sess["epoch"])
             except _WaitTimeout:
@@ -1129,8 +1377,34 @@ class HostService:
                     self._note_error(error, reason_for_error(e), e)
                     self._lost("input_failed", gen=gen, adapter=adapter)
                 break
+            op_ms.append(int((time.monotonic() - op_started) * 1000))
             completed += 1
             self.gw.leases.touch("host")
+        else:
+            index = len(doc["ops"])
+        if error is not None:
+            op_index = index
+            # The failed op's time counts too (attempted ops only).
+            if attempted and len(op_ms) == completed:
+                op_ms.append(int((time.monotonic() - op_started) * 1000))
+        if ctx is not None:
+            ctx.update(completed_ops=completed, error=error,
+                       op_index=op_index, op_ms=list(op_ms))
+        # Settle (U5) when input ran and the last op was not a wait:
+        # the post-shot should show the UI after it reacts, not the
+        # frame from before it did. Skipped on OUTCOME_UNKNOWN (the
+        # session is being torn down) and settle_ms=0.
+        if error != "OUTCOME_UNKNOWN" and completed > 0 \
+                and doc["ops"][-1]["op"] not in ("wait_change", "wait_stable") \
+                and self._adapter is adapter \
+                and self.gw.sessions.get("host")["state"] == "READY":
+            settle_error = self._settle(
+                doc.get("settle_ms", DEFAULT_SETTLE_MS), gen, adapter, lease)
+            if settle_error is not None and error is None:
+                error = settle_error
+                op_index = len(doc["ops"]) - 1
+            if ctx is not None:
+                ctx.update(error=error, op_index=op_index)
         shot_id = shot_sha = None
         if error != "OUTCOME_UNKNOWN" and self._adapter is not None \
                 and self.gw.sessions.get("host")["state"] == "READY":
@@ -1139,14 +1413,25 @@ class HostService:
                 shot_id, shot_sha = shot.shot_id, shot.sha256
             except HostError:
                 pass  # lease may have ended mid-batch: SHOT_GONE is correct
-        self.gw.audit.append("batch_outcome", {
+        result = {"completed_ops": completed, "error": error,
+                  "shot_id": shot_id, "shot_sha256": shot_sha,
+                  "epoch": sess["epoch"]}
+        if detail:
+            result.update(op_index=op_index, op_ms=op_ms)
+            if doc.get("batch_id"):
+                result["batch_id"] = doc["batch_id"]
+        if ctx is not None:
+            ctx["result"] = {**result, "op_index": op_index,
+                             "op_ms": op_ms}
+        outcome_audit = {
             "completed_ops": completed, "error": error, "shot_id": shot_id,
             "shot_sha256": shot_sha, "epoch": sess["epoch"],
             "lease_id": lease["lease_id"],
-            "duration_ms": int((self.clock() - started) * 1000)})
-        return {"completed_ops": completed, "error": error,
-                "shot_id": shot_id, "shot_sha256": shot_sha,
-                "epoch": sess["epoch"]}
+            "duration_ms": int((self.clock() - started) * 1000)}
+        if doc.get("batch_id"):
+            outcome_audit["batch_id"] = doc["batch_id"]
+        self.gw.audit.append("batch_outcome", outcome_audit)
+        return result
 
     def _run_op(self, op, deadline, gen=None, adapter=None, epoch=None):
         a, kind = adapter if adapter is not None else self._adapter, op["op"]

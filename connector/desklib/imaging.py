@@ -145,13 +145,15 @@ def crop_png(data, region):
 
 
 def jpeg_frame(data, max_width=1280, quality=70):
+    # max_width=None: full-size transcode (U5 inline JPEG; coordinates
+    # stay in the one full-frame space, never downscaled).
     """Transcode PNG frame to JPEG in RAM for owner live view."""
     Image = _pil()
     try:
         with Image.open(io.BytesIO(data)) as im:
             im.load()
             rgb = im.convert("RGB")
-            if rgb.size[0] > max_width:
+            if max_width is not None and rgb.size[0] > max_width:
                 h = max(1, round(rgb.size[1] * max_width / rgb.size[0]))
                 rgb = rgb.resize((max_width, h))
             out = io.BytesIO()
