@@ -23,10 +23,16 @@ class AllowlistTests(unittest.TestCase):
         props=dict(cfg().connect_properties())
         self.assertEqual(tuple(props),CONNECT_PROPERTIES)
         self.assertEqual(props["redirectclipboard"],"i:0")
-        self.assertEqual(props["ironrdp_rdpdr"],"i:0")
-        argv=" ".join(self.a._connect_argv())
-        for bad in (SECRET,"skip-certificate","skip_certificate","clipboard:i:1","rdpdr:i:1"):
-            self.assertNotIn(bad,argv)
+        self.assertEqual(props["drivestoredirect"],"s:")
+        self.assertNotIn("ironrdp_password_file",props)
+        self.assertNotIn("ironrdp_cert_fingerprint",props)
+        self.assertNotIn("ClearTextPassword",props)
+        argv=self.a._connect_argv()
+        self.assertEqual(argv[1:4],["connect","--no-prompt","--no-auto-start"])
+        self.assertNotIn("--target",argv)
+        joined=" ".join(argv)
+        for bad in (SECRET,"skip-certificate","skip_certificate","redirectclipboard:i:1","--property"):
+            self.assertNotIn(bad,joined)
     def test_config_injection_rejected(self):
         cases=[dict(host="h\nredirectclipboard:i:1"),dict(host="h:3389;evil"),
             dict(username="u\nx"),dict(cert_fingerprint=""),dict(cert_fingerprint="skip"),
@@ -43,40 +49,54 @@ class AllowlistTests(unittest.TestCase):
             with self.assertRaises(PolicyError): fn()
     # Finding 1: per-subcommand shape, no flag smuggling
     def test_flag_smuggling_rejected(self):
-        bad=[("click","1","2","left","1","--skip-certificate-check"),
-            ("click","--skip-certificate-check","2","left","1"),
-            ("screenshot","--format","png","--output","/tmp/x"),
-            ("screenshot","--format","jpeg"),("status","--verbose"),
-            ("disconnect","x"),("move","1"),("move","1","2","3"),
-            ("move","+1","2"),("move","01","2"),("move","0x10","2"),
-            ("key","enter","extra"),("type","--stdin","hello"),
-            ("type","hello"),("wait-frame","-1"),("wait-frame","60001"),
-            ("wait-frame","1.5"),("scroll","0","0","0","101"),
-            ("connect","--property","redirectclipboard:i:1"),
+        bad=[("mouse-button","--button","left","--pressed","true","--skip-certificate-check"),
+            ("mouse-move","--x","--skip-certificate-check","--y","2"),
+            ("screenshot","--format","png"),
+            ("screenshot","/tmp/shot-0123456789abcdef.png"),
+            ("status","--verbose"),("status","--target","host"),
+            ("disconnect","x"),("mouse-move","--x","1"),
+            ("mouse-move","--x","+1","--y","2"),("mouse-move","--x","01","--y","2"),
+            ("mouse-move","--x","0x10","--y","2"),
+            ("key-scancode","--scancode","0x1C","--pressed","true","extra"),
+            ("key-scancode","--scancode","0x5B","--pressed","true"),
+            ("type-unicode","--text="+"x"*97),("type-unicode","--text=hi"),("type-unicode","hello"),
+            ("wait-frame","--after-frame","-1","--timeout-ms","1000"),
+            ("wait-frame","--after-frame","0","--timeout-ms","60001"),
+            ("wait-frame","1000"),
+            ("wheel","--delta","12001"),("wheel","--delta","120","--vertical"),
+            ("daemon","start"),("daemon","start","--foreground"),
+            ("daemon","start","--overlay","/tmp/overlay-0123456789abcdef.rdp"),
+            ("daemon","start","--skip-certificate-check"),
+            ("cert","trust","evil:3389","a"*64),
+            ("cert","trust","juju-pc.tailnet:3389","b"*64),
+            ("cert","list"),("connect","--prop","redirectclipboard:i:1"),
+            ("connect","--no-prompt","--prop","redirectclipboard:i:1"),
             ("connect","--skip-certificate-check")]
         for argv in bad:
             with self.assertRaises(PolicyError,msg=str(argv)):
                 self.a._build_argv(*argv)
     def test_connect_argv_tamper_rejected(self):
-        good=[]
-        for k,v in cfg().connect_properties(): good+=["--property",f"{k}:{v}"]
-        tampered=list(good); tampered[1]="full address:s:evil:3389"
+        good=["--no-prompt","--no-auto-start"]
+        for k,v in cfg().connect_properties(): good+=["--prop",f"{k}:{v}"]
+        self.a._build_argv("connect",*good)
+        tampered=list(good); tampered[3]="full address:s:evil:3389"
         with self.assertRaises(PolicyError): self.a._build_argv("connect",*tampered)
         with self.assertRaises(PolicyError): self.a._build_argv("connect",*good[:-2])
+        with self.assertRaises(PolicyError): self.a._build_argv("connect",*good[1:])
     # Finding 2: host I5 gating
     def test_host_profile_gating(self):
         for chord in ("enter","esc","tab","space","up","down","left","right","pageup","pagedown"):
-            self.a._build_argv("key",chord)
+            self.a._validate_chord(chord)
         for chord in ("ctrl+s","alt+tab","shift+tab","a","s","backspace","delete","home","ctrl+alt+delete"):
             with self.assertRaises(PolicyError,msg=chord): self.a.key(chord)
         with self.assertRaises(PolicyError): self.a.type_text("hello")
-        with self.assertRaises(PolicyError): self.a._build_argv("type","--stdin")
+        with self.assertRaises(PolicyError): self.a._build_argv("type-unicode","--text=hi")
     def test_host_allow_type_and_vm_profile(self):
         host=RdpAdapter(Path("/bin/x"),cfg(allow_type=True))
-        host._build_argv("type","--stdin")
+        host._build_argv("type-unicode","--text=hi")
         with self.assertRaises(PolicyError): host.key("ctrl+s")  # allow_type != keys
         vm=RdpAdapter(Path("/bin/x"),cfg(profile="vm"))
-        vm._build_argv("type","--stdin"); vm._build_argv("key","ctrl+s")
+        vm._build_argv("type-unicode","--text=hi"); vm._validate_chord("ctrl+s")
     # Finding 5: binary absolute + pin
     def test_binary_absolute_and_pin(self):
         with self.assertRaises(PolicyError): RdpAdapter(Path("ironrdp-agent"),cfg())
@@ -89,11 +109,20 @@ class AllowlistTests(unittest.TestCase):
     # Finding 8: wait_frame timeout alignment (runner captures timeout)
     def test_wait_frame_timeout_aligned(self):
         seen={}
-        class P: returncode=0; stdout=b"7"
-        def runner(argv,stdin,timeout): seen["t"]=timeout; return P()
+        class P:
+            returncode=0
+            def __init__(self,out): self.stdout=out; self.stderr=b""
+        def runner(argv,stdin,timeout):
+            seen.setdefault("argv",[]).append(argv)
+            if argv[1]=="status":
+                return P(b"state: Connected\ndestination: h:3389\nframe: 6\ncredentials loaded: true\n")
+            seen["t"]=timeout
+            return P(b"state: Connected\nframe: 7\ncredentials loaded: true\n")
         a=RdpAdapter(Path("/bin/x"),cfg(),timeout_s=1.0,runner=runner)
         self.assertEqual(a.wait_frame(30000),7)
         self.assertGreaterEqual(seen["t"],35.0)
+        self.assertEqual(seen["argv"][1][1:],
+            ["wait-frame","--after-frame","6","--timeout-ms","30000"])
     # Finding 4: password file checks at connect
     def test_password_file_checks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -130,9 +159,9 @@ class AllowlistTests(unittest.TestCase):
                    lambda:none.scroll(1,1,0,1),lambda:none.drag(1,1,2,2)):
             with self.assertRaises(PolicyError): fn()
         full=RdpAdapter(Path("/bin/x"),cfg(input_level="full"))
-        full._build_argv("type","--stdin")
-        full._build_argv("key","ctrl+s"); full._build_argv("key","alt+tab")
-        full._build_argv("key","backspace")
+        full._build_argv("type-unicode","--text=hi")
+        full._validate_chord("ctrl+s"); full._validate_chord("alt+tab")
+        full._validate_chord("backspace")
         for chord in ("win+r","meta","super+l","ctrl+win"):
             with self.assertRaises(PolicyError): full.key(chord)
         with self.assertRaises(PolicyError): cfg(input_level="root")
@@ -160,34 +189,126 @@ class FakeIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(self.a.wait_frame(1000),0); self.a.disconnect()
         for argv in self.recorded():
             self.assertIn(argv[1],ALLOWED_SUBCOMMANDS)
+            self.assertNotIn("--target",argv)
             self.assertNotIn(SECRET," ".join(argv))
+            self.assertNotIn("hello"," ".join(argv))  # fake log redacts type text
+        subs=[argv[1] for argv in self.recorded()]
+        self.assertEqual(subs[:4],["daemon","cert","daemon","status"])
+        self.assertIn("connect",subs)
+        # generated overlay was unlinked after daemon start
+        overlay=[argv[4] for argv in self.recorded()
+                 if argv[1]=="daemon" and len(argv)>3 and argv[2]=="start"][0]
+        self.assertFalse(os.path.exists(overlay))
     def test_drop_surfaces_error(self):
         self.a.connect(); os.environ["FAKE_RDP_SCENARIO"]="drop"
         with self.assertRaises(AdapterError): self.a.screenshot()
     def test_delay_times_out(self):
         self.a.connect(); os.environ["FAKE_RDP_SCENARIO"]="delay"; self.a._timeout=0.3
         with self.assertRaises(AdapterError): self.a.screenshot()
+    def test_type_chunking_and_status_shapes(self):
+        self.a.connect()
+        self.a.type_text("x"*200)  # 96+96+8 chunks, none over the CLI limit
+        chunks=[argv for argv in self.recorded() if argv[1]=="type-unicode"]
+        self.assertEqual(len(chunks),3)
+        os.environ["FAKE_RDP_SCENARIO"]="status-closed"
+        self.assertEqual(self.a.status(),"closed")
+        self.a.disconnect()
+    def test_password_newline_rejected_and_overlay_not_left(self):
+        with tempfile.TemporaryDirectory() as td:
+            pw=Path(td)/"pw"; pw.write_text("line1\nline2\n"); os.chmod(pw,0o600)
+            a=RdpAdapter(FAKE,cfg(password_file=pw,profile="vm"),
+                         allow_fake_env=True,runtime_dir=td)
+            with self.assertRaises(PolicyError): a.connect()
+            self.assertEqual(list(Path(td).glob("overlay-*.rdp")),[])
+    def test_hyphen_text_and_scroll_notches(self):
+        self.a.connect()
+        self.a.type_text("- item --help")
+        chunks=[argv for argv in self.recorded() if argv[1]=="type-unicode"]
+        self.assertEqual(chunks[-1][2],"--text=<redacted>")  # log redaction
+        self.a.scroll(10,10,2,-3)
+        wheels=[argv[2:] for argv in self.recorded() if argv[1]=="wheel"]
+        # dy=-3 up: three +120; dx=2 right: two +120 --horizontal
+        self.assertEqual(wheels,[["--delta","120"]]*3
+                         +[["--delta","120","--horizontal"]]*2)
+        self.a.disconnect()
+    def test_connect_slow_polls_to_ready(self):
+        os.environ["FAKE_RDP_SCENARIO"]="connect-slow"
+        self.a.connect(); self.assertEqual(self.a.status(),"ready")
+        self.a.disconnect()
+    def test_failed_connect_stops_daemon(self):
+        os.environ["FAKE_RDP_SCENARIO"]="connect-fail"
+        with self.assertRaises(AdapterError): self.a.connect()
+        state=json.load(open(os.environ["FAKE_RDP_STATE"]))
+        self.assertFalse(state.get("daemon"))
+        self.assertFalse(state.get("credentials"))
+        self.a.disconnect()  # idempotent teardown
+    def test_disconnect_fail_still_verified_teardown(self):
+        self.a.connect()
+        os.environ["FAKE_RDP_SCENARIO"]="disconnect-fail"
+        self.a.disconnect()  # session disconnect fails, daemon stop confirms
+        state=json.load(open(os.environ["FAKE_RDP_STATE"]))
+        self.assertFalse(state.get("daemon"))
+    def test_cancel_latches(self):
+        self.a.connect()
+        self.assertFalse(self.a.cancel_current())  # no child in flight
+        with self.assertRaises(AdapterError): self.a.screenshot()
+        with self.assertRaises(AdapterError): self.a.connect()
+        self.a.disconnect()  # teardown still allowed
+    def test_release_after_failed_press(self):
+        calls=[]
+        class P:
+            def __init__(self,rc): self.returncode=rc; self.stdout=b""; self.stderr=b""
+        def runner(argv,stdin,timeout):
+            calls.append(argv[1:])
+            # fail the 's' press (0x1F true), succeed everything else
+            if argv[1]=="key-scancode" and "0x1F" in argv and "true" in argv:
+                return P(1)
+            return P(0)
+        a=RdpAdapter(Path("/bin/x"),cfg(profile="vm"),runner=runner)
+        with self.assertRaises(AdapterError): a.key("ctrl+s")
+        releases=[c for c in calls if c[0]=="key-scancode" and "false" in c]
+        self.assertEqual(len(releases),2)  # s and ctrl both released
+    def test_daemon_start_failure_stops_daemon(self):
+        calls=[]
+        class P:
+            def __init__(self,rc,out=b"",err=b""):
+                self.returncode=rc; self.stdout=out; self.stderr=err
+        def runner(argv,stdin,timeout):
+            calls.append(argv[1:])
+            if argv[1]=="daemon" and argv[2]=="start": return P(1)
+            if argv[1]=="daemon" and argv[2]=="stop": return P(0)
+            return P(0)
+        with tempfile.TemporaryDirectory() as td:
+            pw=Path(td)/"pw"; pw.write_text(SECRET); os.chmod(pw,0o600)
+            a=RdpAdapter(Path("/bin/x"),cfg(password_file=pw,profile="vm"),
+                         runner=runner,runtime_dir=td)
+            with self.assertRaises(AdapterError): a.connect()
+            self.assertEqual(list(Path(td).glob("overlay-*.rdp")),[])
+        stops=[c for c in calls if c[:2]==["daemon","stop"]]
+        self.assertGreaterEqual(len(stops),2)  # pre-start + failure cleanup
     def test_cert_mismatch_fails_connect(self):
         os.environ["FAKE_RDP_SCENARIO"]="cert-mismatch"
         with self.assertRaises(AdapterError): self.a.connect()
     # Finding 3: fake itself rejects forbidden argv/properties
     def test_fake_rejects_forbidden(self):
         env=dict(os.environ)
-        bad=[["now","--target","juju-pc"],["clipboard","--target","juju-pc"],
-            ["screenshot","--target","juju-pc","--format","png","--skip-certificate-check"],
-            ["click","--target","juju-pc","1","2","left","1","extra"],
-            ["key","--target","juju-pc","win+r"],
+        bad=[["now","run","x"],["clipboard-get"],
+            ["screenshot","--target","juju-pc","--format","png"],
+            ["mouse-button","--button","left","--pressed","true","extra"],
+            ["key-scancode","--scancode","0xZZ","--pressed","true"],
             ["connect","--target","juju-pc","--property","redirectclipboard:i:1"],
+            ["connect","--prop","redirectclipboard:i:1"],
+            ["daemon","start","--skip-certificate-check"],
             ["status","--target","../etc"]]
         for argv in bad:
             r=subprocess.run([str(FAKE),*argv],capture_output=True,env=env)
             self.assertNotEqual(r.returncode,0,argv)
         # tampered property value in otherwise-complete connect
-        props=[]
+        props=["--no-prompt","--no-auto-start"]
         for k,v in cfg().connect_properties():
             if k=="redirectclipboard": v="i:1"
-            props+=["--property",f"{k}:{v}"]
-        r=subprocess.run([str(FAKE),"connect","--target","juju-pc",*props],capture_output=True,env=env)
+            props+=["--prop",f"{k}:{v}"]
+        r=subprocess.run([str(FAKE),"connect",*props],capture_output=True,env=env)
         self.assertNotEqual(r.returncode,0)
 
 if __name__=="__main__": unittest.main()

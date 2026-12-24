@@ -257,7 +257,7 @@
       register: deskgw_config_after
 
     # Host RDP config merge (disabled by default). Carries only connection
-    # parameters + overlay PATH; no password value is read or written.
+    # parameters + raw password PATH; no password value is read or written.
     - name: Validate host RDP vars when enabled
       ansible.builtin.assert:
         that:
@@ -282,12 +282,12 @@
         fail_msg: "ironrdp-agent missing or sha256 pin mismatch; not enabling host RDP."
       when: deskgw_host_rdp_enabled | bool
 
-    - name: Stat password overlay when host RDP enabled (never read)
+    - name: Stat raw password file when host RDP enabled (never read)
       ansible.builtin.stat:
         path: "{{ deskgw_host_rdp_password_file }}"
       register: deskgw_host_overlay
       when: deskgw_host_rdp_enabled | bool
-    - name: Assert password overlay shape when host RDP enabled
+    - name: Assert raw password file shape when host RDP enabled
       ansible.builtin.assert:
         that:
           - deskgw_host_overlay.stat.exists

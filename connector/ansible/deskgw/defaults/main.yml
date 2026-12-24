@@ -33,7 +33,7 @@ deskgw_provision: true
 
 # Host RDP (DESIGN-RDP): DISABLED by default. Enabling is a supervised,
 # separately reviewed step (U0 spike + view-only first); these vars only
-# carry connection parameters and the password overlay PATH. No password
+# carry connection parameters and the raw password file PATH. No password
 # value ever goes through this role/repo/config.
 deskgw_host_rdp_enabled: false
 deskgw_host_rdp_host: ""            # juju-pc tailnet FQDN (*.ts.net) or tailnet IP
@@ -43,7 +43,7 @@ deskgw_host_rdp_domain: ""
 deskgw_host_rdp_cert_sha256: ""     # pinned, read at the PC
 deskgw_host_rdp_binary: "/opt/deskgw/ironrdp-agent"
 deskgw_host_rdp_binary_sha256: ""   # mandatory pin when enabled
-deskgw_host_rdp_password_file: "/var/lib/deskgw/host-rdp-password"  # overlay path only, 0600 deskgw
+deskgw_host_rdp_password_file: "/var/lib/deskgw/host-rdp-password"  # raw password path only, 0600 deskgw
 deskgw_host_rdp_width: 1600
 deskgw_host_rdp_height: 1000
 deskgw_host_rdp_lease_max_minutes: 60

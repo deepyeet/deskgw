@@ -74,7 +74,7 @@ def provision(state_dir, relay_url=None, bind="127.0.0.1",
         "ctl_allowed_uids": [],
         # Host RDP disabled by default (DESIGN-RDP). Enabling requires the
         # full host_rdp block (tailnet host, cert+binary sha256 pins,
-        # username) plus the password overlay file at password_file
+        # username) plus the raw password file at password_file
         # (0600 deskgw-owned; path only here, never a password value).
         "host_rdp": {"enabled": False,
                      "password_file": "/var/lib/deskgw/host-rdp-password"},

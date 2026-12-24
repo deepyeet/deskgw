@@ -60,7 +60,7 @@ def main(argv=None):
         seed = f.read()
     # Host RDP: disabled unless host_rdp.enabled; invalid config fails
     # closed (host API refused, lr API stays up, refusal audited). Config
-    # carries only the password overlay PATH, never a password value.
+    # carries only the raw password file PATH, never a password value.
     host_cfg = HostConfig(enabled=False)
     host_refused = None
     try:

@@ -44,7 +44,7 @@ full=control), RAM screenshot cache (4 frames/32MiB/TTL 600s, random
 before input, owner live view/STOP stub. Nothing runs unless config
 `host_rdp.enabled=true` with tailnet host, cert+binary sha256 pins and
 username; invalid config fails closed (lr stays up, `host_config_refused`
-audited). Config carries only the password overlay PATH
+audited). Config carries only the raw password file PATH
 (`/var/lib/deskgw/host-rdp-password`, 0600 deskgw-owned); the gateway never
 reads a password value. No host install is performed by this code; U0 spike
 + supervised view-only rollout (DESIGN-RDP s11-12) gate any enable.

@@ -1,101 +1,274 @@
 #!/usr/bin/env python3
-"""Fake ironrdp-agent CLI (U6). Strictly validates argv/properties, fails
-rc=2 on forbidden, mirroring adapter allowlist so flag/property smuggling
-regressions fail integration tests.
-Env: FAKE_RDP_STATE, FAKE_RDP_LOG,
+"""Fake ironrdp-agent 0.2.0 CLI (U6). Mirrors the real shapes verified
+against the pinned binary (2026-12-24): no --target; `daemon start
+--overlay FILE` / `daemon stop`; `cert trust HOST:PORT SHA256`;
+`connect --no-prompt --no-auto-start --prop KEY:TYPE:VALUE ...`;
+`status` report lines (state/destination/frame/credentials loaded);
+`screenshot PATH` writes PNG + prints `wrote PATH (WxH, N bytes)`;
+mouse-move/mouse-button/wheel/type-unicode/key-scancode;
+`wait-frame --after-frame N --timeout-ms M` prints the status report;
+`disconnect` leaves the daemon running.
+
+Strictly validates argv/properties, fails rc=2 on forbidden, mirroring
+the adapter allowlist so flag/property smuggling regressions fail
+integration tests. Env: FAKE_RDP_STATE, FAKE_RDP_LOG (argv JSONL with
+type-unicode text redacted; overlay contents never read beyond checking
+a ClearTextPassword line exists, never logged),
 FAKE_RDP_SCENARIO=normal|drop|delay|cert-mismatch|change|status-closed|
 disconnect-fail|connect-fail. Screenshot size follows connect
-desktopwidth/height; "change" alters frame colour per screenshot (stale/
-wait tests). Typed text (stdin) is read and discarded, never logged.
+desktopwidth/height; "change" alters frame colour per screenshot
+(stale/wait tests).
 """
 import json, os, re, sys, time
-ALLOWED={"connect","disconnect","status","screenshot","move","click","drag","scroll","type","key","wait-frame"}
-FORBIDDEN=("skip-certificate","skip_certificate","clipboard","rdpdr","rail","gw-forward","trust","now")
-PROPS={"full address":("s",r"[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}"),"username":("s",r"[A-Za-z0-9][A-Za-z0-9._@\\-]*"),"domain":("s",r"[A-Za-z0-9._-]*"),"desktopwidth":("i",r"[0-9]+"),"desktopheight":("i",r"[0-9]+"),"redirectclipboard":("i",r"0"),"ironrdp_rdpdr":("i",r"0"),"enablecredsspsupport":("i",r"[01]"),"ironrdp_cert_fingerprint":("s",r"[0-9a-f]{64}"),"ironrdp_password_file":("s",r"/[^:]*")}
-def _png(w=64,h=48,rgb=b"\x40\x80\xc0"):
-    import struct,zlib
-    def chunk(t,d): return struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)&0xffffffff)
-    raw=b"".join(b"\x00"+rgb*w for _ in range(h))
-    return (b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))
-            +chunk(b"IDAT",zlib.compress(raw))+chunk(b"IEND",b""))
-PNG=_png()
+ALLOWED = {"connect", "disconnect", "status", "screenshot", "daemon",
+           "cert", "mouse-move", "mouse-button", "wheel", "type-unicode",
+           "key-scancode", "wait-frame"}
+FORBIDDEN = ("skip-certificate", "skip_certificate", "rail", "gw-forward",
+             "now", "clipboard-get", "clipboard-set", "attach", "sandbox",
+             "--target", "--property", "--format", "--stdin", "--rdpdr",
+             "--smartcard", "--foreground", "--endpoint", "--backend",
+             "--password", "--server", "--username", "--domain")
+PROPS = {"full address": ("s", r"[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}"),
+         "username": ("s", r"[A-Za-z0-9][A-Za-z0-9._@\\-]*"),
+         "domain": ("s", r"[A-Za-z0-9._-]*"),
+         "desktopwidth": ("i", r"[0-9]+"), "desktopheight": ("i", r"[0-9]+"),
+         "redirectclipboard": ("i", r"0"), "drivestoredirect": ("s", r""),
+         "redirectprinters": ("i", r"0"), "redirectcomports": ("i", r"0"),
+         "redirectsmartcards": ("i", r"0"), "redirectposdevices": ("i", r"0"),
+         "audiomode": ("i", r"2"), "audiocapturemode": ("i", r"0"),
+         "camerastoredirect": ("s", r""), "redirectlocation": ("i", r"0"),
+         "enablecredsspsupport": ("i", r"[01]")}
+SCANCODE_RE = re.compile(r"0x[0-9A-F]{1,4}")
+ALLOWED_SCANCODES = {"0x1", "0xE", "0xF", "0x1C", "0x1D", "0x2A", "0x38",
+    "0x39", "0xE047", "0xE048", "0xE049", "0xE04B", "0xE04D", "0xE04F",
+    "0xE050", "0xE051", "0xE053"} | {
+    f"0x{c:X}" for c in (0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,
+    0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1E,0x1F,0x20,0x21,
+    0x22,0x23,0x24,0x25,0x26,0x2C,0x2D,0x2E,0x2F,0x30,0x31,0x32)}
+
+def _png(w=64, h=48, rgb=b"\x40\x80\xc0"):
+    import struct, zlib
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(
+            ">I", zlib.crc32(t + d) & 0xffffffff)
+    raw = b"".join(b"\x00" + rgb * w for _ in range(h))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
 def fail(m):
-    print(f"fake: forbidden/invalid: {m}",file=sys.stderr); return 2
-def int_arg(a,lo,hi):
-    return bool(re.fullmatch(r"-?(0|[1-9][0-9]*)",a)) and lo<=int(a)<=hi
-def validate(sub,args):
+    print(f"fake: forbidden/invalid: {m}", file=sys.stderr); return 2
+
+def int_arg(a, lo, hi):
+    return bool(re.fullmatch(r"-?(0|[1-9][0-9]*)", a)) and lo <= int(a) <= hi
+
+def validate(sub, args):
     if sub not in ALLOWED: return f"subcommand {sub}"
     for a in args:
-        if sub!="connect" and any(t in a.lower() for t in FORBIDDEN): return f"token {a}"
-        if a.startswith("-") and a not in ("--format","--stdin","--property"): return f"flag {a}"
-    if sub in ("disconnect","status"): return None if not args else f"{sub} args"
-    if sub=="connect":
-        if len(args)!=2*len(PROPS): return "connect property count"
-        seen={}
-        for i in range(0,len(args),2):
-            if args[i]!="--property": return "connect flag"
-            m=re.fullmatch(r"([^:]+):([si]):(.*)",args[i+1])
+        if any(t == a or t in a for t in FORBIDDEN
+               if t.startswith("--")) and sub != "type-unicode":
+            return f"token {a}"
+    if sub == "daemon":
+        if args == ["stop"]: return None
+        if len(args) == 3 and args[:2] == ["start", "--overlay"] \
+                and re.fullmatch(r"/.*/overlay-[0-9a-f]{16}\.rdp", args[2]):
+            return None
+        return "daemon args"
+    if sub == "cert":
+        ok = len(args) == 3 and args[0] == "trust" \
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}", args[1]) \
+            and re.fullmatch(r"[0-9a-f]{64}", args[2])
+        return None if ok else "cert args"
+    if sub == "connect":
+        if args[:2] != ["--no-prompt", "--no-auto-start"]:
+            return "connect must start --no-prompt --no-auto-start"
+        rest = args[2:]
+        if len(rest) != 2 * len(PROPS): return "connect property count"
+        seen = {}
+        for i in range(0, len(rest), 2):
+            if rest[i] != "--prop": return "connect flag"
+            m = re.fullmatch(r"([^:]+):([si]):(.*)", rest[i + 1])
             if not m: return "property shape"
-            name,typ,val=m.groups()
+            name, typ, val = m.groups()
             if name not in PROPS or name in seen: return f"property {name}"
-            wt,pat=PROPS[name]
-            if typ!=wt or not re.fullmatch(pat,val): return f"property value {name}"
-            seen[name]=val
-        return None if set(seen)==set(PROPS) else "missing property"
-    if sub=="screenshot": return None if args==["--format","png"] else "screenshot args"
-    if sub=="move":
-        return None if len(args)==2 and int_arg(args[0],0,7679) and int_arg(args[1],0,4319) else "move args"
-    if sub=="click":
-        return None if len(args)==4 and int_arg(args[0],0,7679) and int_arg(args[1],0,4319) and args[2] in ("left","right","middle") and args[3] in ("1","2") else "click args"
-    if sub=="drag":
-        return None if len(args)==4 and all(int_arg(a,0,7679) for a in args) else "drag args"
-    if sub=="scroll":
-        return None if len(args)==4 and int_arg(args[0],0,7679) and int_arg(args[1],0,4319) and int_arg(args[2],-100,100) and int_arg(args[3],-100,100) else "scroll args"
-    if sub=="type": return None if args==["--stdin"] else "type args"
-    if sub=="key":
-        ok=len(args)==1 and bool(re.fullmatch(r"[a-z0-9]+(\+[a-z0-9]+){0,3}",args[0])) and not any(p in ("win","meta","super") for p in args[0].split("+"))
-        return None if ok else "key args"
-    if sub=="wait-frame":
-        return None if len(args)==1 and int_arg(args[0],0,60000) else "wait-frame args"
+            wt, pat = PROPS[name]
+            if typ != wt or not re.fullmatch(pat, val):
+                return f"property value {name}"
+            seen[name] = val
+        return None if set(seen) == set(PROPS) else "missing property"
+    if sub in ("disconnect", "status"):
+        return None if not args else f"{sub} args"
+    if sub == "screenshot":
+        ok = len(args) == 1 and re.fullmatch(r"/.*/shot-[0-9a-f]{16}\.png", args[0])
+        return None if ok else "screenshot args"
+    if sub == "mouse-move":
+        ok = len(args) == 4 and args[0] == "--x" and args[2] == "--y" \
+            and int_arg(args[1], 0, 7679) and int_arg(args[3], 0, 4319)
+        return None if ok else "mouse-move args"
+    if sub == "mouse-button":
+        ok = len(args) == 4 and args[0] == "--button" and args[2] == "--pressed" \
+            and args[1] in ("left", "right", "middle") \
+            and args[3] in ("true", "false")
+        return None if ok else "mouse-button args"
+    if sub == "wheel":
+        ok = len(args) in (2, 3) and args[0] == "--delta" \
+            and args[1] in ("120", "-120") \
+            and (len(args) == 2 or args[2] == "--horizontal")
+        return None if ok else "wheel args"
+    if sub == "type-unicode":
+        ok = len(args) == 1 and args[0].startswith("--text=") \
+            and 1 <= len(args[0]) - len("--text=") <= 96
+        return None if ok else "type-unicode args"
+    if sub == "key-scancode":
+        ok = len(args) == 4 and args[0] == "--scancode" \
+            and args[2] == "--pressed" and args[1] in ALLOWED_SCANCODES \
+            and args[3] in ("true", "false")
+        return None if ok else "key-scancode args"
+    if sub == "wait-frame":
+        ok = len(args) == 4 and args[0] == "--after-frame" \
+            and args[2] == "--timeout-ms" \
+            and int_arg(args[1], 0, 2**31 - 1) and int_arg(args[3], 0, 60000)
+        return None if ok else "wait-frame args"
     return "unreachable"
+
+def load_state():
+    path = os.environ.get("FAKE_RDP_STATE")
+    if path and os.path.exists(path):
+        return path, json.load(open(path))
+    return path, {}
+
+def save_state(path, state):
+    if path:
+        json.dump(state, open(path, "w"))
+
+def status_report(state, scenario):
+    if scenario == "status-closed" or not state.get("daemon"):
+        lines = ["state: NoSession"]
+    elif state.get("failed"):
+        lines = ["state: Failed",
+                 f"destination: {state.get('destination', '')}",
+                 f"detail: {state['failed']}"]
+    elif state.get("connecting"):
+        lines = ["state: Connecting",
+                 f"destination: {state.get('destination', '')}"]
+    elif state.get("connected"):
+        lines = ["state: Connected",
+                 f"destination: {state.get('destination', '')}",
+                 f"frame: {state.get('frame', 1)}"]
+    else:
+        lines = ["state: NoSession"]
+    lines.append("credentials loaded: "
+                 + ("true" if state.get("credentials") else "false"))
+    return "\n".join(lines)
+
 def main(argv):
-    if len(argv)<4 or argv[2]!="--target" or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}",argv[3]):
+    if len(argv) < 2:
         return fail("argv head")
-    sub,args=argv[1],argv[4:]
-    err=validate(sub,args)
+    sub, args = argv[1], argv[2:]
+    err = validate(sub, args)
     if err: return fail(err)
-    log=os.environ.get("FAKE_RDP_LOG")
+    log = os.environ.get("FAKE_RDP_LOG")
     if log:
-        with open(log,"a") as f: f.write(json.dumps({"argv":argv})+"\n")
-    scenario=os.environ.get("FAKE_RDP_SCENARIO","normal")
-    state_path=os.environ.get("FAKE_RDP_STATE"); state={}
-    if state_path and os.path.exists(state_path): state=json.load(open(state_path))
-    if scenario=="delay": time.sleep(2)
-    if sub=="connect":
-        if scenario=="cert-mismatch": print("cert mismatch",file=sys.stderr); return 3
-        if scenario=="connect-fail": print("connect failed",file=sys.stderr); return 3
-        props={}
-        for i in range(0,len(args),2):
-            name,_,val=args[i+1].partition(":"); props[name]=val
-        state["connected"]=True
-        state["width"]=int(props.get("desktopwidth","i:64").split(":")[-1])
-        state["height"]=int(props.get("desktopheight","i:48").split(":")[-1])
-        state["shots"]=0
-    elif sub=="disconnect":
-        if scenario=="disconnect-fail":
-            print("disconnect failed",file=sys.stderr); return 3
-        state["connected"]=False
-    elif not state.get("connected"): print("not connected",file=sys.stderr); return 3
-    if scenario=="drop" and sub=="screenshot": print("session dropped",file=sys.stderr); return 3
-    if state_path: json.dump(state,open(state_path,"w"))
-    if sub=="status":
-        print("closed" if scenario=="status-closed" or not state.get("connected") else "ready")
-    elif sub=="screenshot":
-        state["shots"]=state.get("shots",0)+1
-        if state_path: json.dump(state,open(state_path,"w"))
-        rgb=b"\xff\xff\xff" if scenario=="change" and state["shots"]>1 else b"\x40\x80\xc0"
-        sys.stdout.buffer.write(_png(state.get("width",64),state.get("height",48),rgb))
-    elif sub=="type": sys.stdin.buffer.read()
-    elif sub=="wait-frame": print("1")
+        shown = list(argv)
+        if sub == "type-unicode":
+            shown[2] = "--text=<redacted>"
+        with open(log, "a") as f:
+            f.write(json.dumps({"argv": shown}) + "\n")
+    scenario = os.environ.get("FAKE_RDP_SCENARIO", "normal")
+    state_path, state = load_state()
+    if scenario == "delay" and sub == "screenshot":
+        time.sleep(2)
+    if sub == "cert":
+        state["trusted"] = args[1]
+    elif sub == "daemon" and args[0] == "start":
+        # Overlay must exist, be 0600, carry a ClearTextPassword line.
+        # Content is checked for shape only and never logged/echoed.
+        try:
+            st = os.lstat(args[2])
+            body = open(args[2], "rb").read()
+        except OSError:
+            print("Error: overlay unreadable", file=sys.stderr); return 1
+        if (st.st_mode & 0o777) != 0o600 \
+                or not re.search(rb"(?m)^ClearTextPassword:s:.+$", body):
+            print("Error: overlay must be 0600 with ClearTextPassword",
+                  file=sys.stderr); return 1
+        state.update(daemon=True, credentials=True, connected=False,
+                     failed=None)
+        print(f"daemon started at {os.environ.get('XDG_RUNTIME_DIR', '')}"
+              "/ironrdp-agent-0.sock")
+    elif sub == "daemon":  # stop
+        if not state.get("daemon"):
+            print("Error: daemon is not running", file=sys.stderr); return 1
+        state.update(daemon=False, credentials=False, connected=False,
+                     failed=None)
+        print("daemon stopped")
+    elif sub == "connect":
+        if not state.get("daemon"):
+            print("Error: connect to daemon: No such file or directory",
+                  file=sys.stderr); return 1
+        if not state.get("credentials"):
+            print("Error: missing required fields: password",
+                  file=sys.stderr); return 1
+        props = {}
+        rest = args[2:]
+        for i in range(0, len(rest), 2):
+            name, _, val = rest[i + 1].partition(":")
+            props[name] = val
+        state["destination"] = props.get("full address", "s:").split(":", 1)[-1]
+        if state.get("trusted") != state["destination"]:
+            state.update(connected=False,
+                         failed="certificate not trusted for destination")
+            print("ok"); save_state(state_path, state); return 0
+        state["width"] = int(props.get("desktopwidth", "i:64").split(":")[-1])
+        state["height"] = int(props.get("desktopheight", "i:48").split(":")[-1])
+        if scenario == "cert-mismatch":
+            state.update(connected=False,
+                         failed="certificate fingerprint mismatch")
+        elif scenario == "connect-fail":
+            state.update(connected=False,
+                         failed="[TCP connect] Connection refused")
+        elif scenario == "connect-slow":
+            state.update(connected=False, failed=None, connecting=2,
+                         frame=0, shots=0)
+        else:
+            state.update(connected=True, failed=None, frame=1, shots=0)
+        print("ok")
+    elif sub == "status":
+        if not state.get("daemon"):
+            print("Error: connect to daemon: No such file or directory",
+                  file=sys.stderr); return 1
+        print(status_report(state, scenario))
+        if state.get("connecting"):
+            state["connecting"] -= 1
+            if not state["connecting"]:
+                state.update(connected=True, frame=1)
+    elif sub == "disconnect":
+        if scenario == "disconnect-fail":
+            print("Error: disconnect failed", file=sys.stderr); return 1
+        if not state.get("connected"):
+            print("Error: no active session", file=sys.stderr); return 1
+        state["connected"] = False
+    else:
+        if not state.get("connected"):
+            print("Error: no active session", file=sys.stderr); return 1
+        if scenario == "drop" and sub == "screenshot":
+            print("Error: session dropped", file=sys.stderr); return 1
+        if sub == "screenshot":
+            state["shots"] = state.get("shots", 0) + 1
+            state["frame"] = state.get("frame", 1) + 1
+            rgb = b"\xff\xff\xff" if scenario == "change" \
+                and state["shots"] > 1 else b"\x40\x80\xc0"
+            data = _png(state.get("width", 64), state.get("height", 48), rgb)
+            fd = os.open(args[0], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try: os.write(fd, data)
+            finally: os.close(fd)
+            print(f"wrote {args[0]} ({state.get('width', 64)}x"
+                  f"{state.get('height', 48)}, {len(data)} bytes)")
+        elif sub == "wait-frame":
+            state["frame"] = max(state.get("frame", 1), int(args[1]) + 1)
+            print(status_report(state, scenario))
+    save_state(state_path, state)
     return 0
-if __name__=="__main__": sys.exit(main(sys.argv))
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

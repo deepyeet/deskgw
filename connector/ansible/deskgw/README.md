@@ -70,7 +70,7 @@ Release archive ships `deskgw` + `desklib`; role installs `python3-pil`;
 unit sets HOME/XDG_RUNTIME_DIR=/run/deskgw. Host stays off unless
 `deskgw_host_rdp_enabled: true` plus tailnet host, username, cert_sha256 and
 binary_sha256 pins (role asserts them, the binary checksum, and that the
-password overlay pre-exists as a 0600 regular file owned by deskgw — it is
+raw password file pre-exists as a 0600 regular file owned by deskgw — it is
 never read). The role merges only connection parameters + overlay PATH into
 config.json via `deskgw host-config` (stdin JSON); no password value ever
 passes through Ansible, the repo, or config. Owner live-view/STOP stub needs

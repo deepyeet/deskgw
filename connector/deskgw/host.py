@@ -3,9 +3,11 @@ screenshot cache, strict input batch with stale check, owner live view/STOP.
 
 Disabled by default: nothing here runs unless config host_rdp.enabled=true
 and validation passes (fail closed: lr API stays up, host routes refuse).
-The gateway never reads the Windows password value; config carries only the
-overlay file *path*, which the adapter passes to ironrdp-agent and checks
-(0600, regular, euid-owned, no symlink) at connect. No host install here.
+Config carries only the raw password file *path*; at connect the adapter
+(desklib, same process/uid) checks it (0600, regular, euid-owned, no
+symlink), reads it, and generates a 0600 overlay .rdp with
+ClearTextPassword for `daemon start --overlay`, unlinking the overlay
+after start. The value never reaches argv, logs, audit, or the client.
 
 Adapter seam: adapter_factory(mode) -> object with connect/disconnect/
 status/screenshot/move/click/drag/scroll/type_text/key and optional
@@ -74,7 +76,7 @@ class HostConfig:
     cert_sha256: str = ""
     binary: str = "/opt/deskgw/ironrdp-agent"
     binary_sha256: str = ""
-    password_file: str = "/var/lib/deskgw/host-rdp-password"  # overlay PATH only
+    password_file: str = "/var/lib/deskgw/host-rdp-password"  # raw password PATH only
     width: int = 1600
     height: int = 1000
     lease_max_minutes: int = 60
@@ -151,7 +153,7 @@ class HostConfig:
             raise PolicyError("host_rdp.binary_sha256 pin is mandatory for host")
         pw = Path(self.password_file)
         if not pw.is_absolute() or ":" in str(pw):
-            raise PolicyError("host_rdp.password_file must be an absolute overlay path")
+            raise PolicyError("host_rdp.password_file must be an absolute password file path")
         if not (320 <= self.width <= 7680 and 240 <= self.height <= 4320):
             raise PolicyError("host_rdp width/height out of adapter bounds")
         if not 1 <= self.lease_max_minutes <= 60:
