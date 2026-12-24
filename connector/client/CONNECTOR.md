@@ -164,7 +164,7 @@ all output is one JSON object; exit nonzero on error.
 - `stats` — p50/p95 elapsed per command from the trace.
 - `lr status|search [QUERY]|preview ID|plan ID SETTINGS.json|apply PLAN_ID|
   restore RECEIPT_ID|export ID...` — Lightroom through the same gateway and
-  credential (ported from the old `client.py`). Numeric IDs only, export at
+  credential. Numeric IDs only, export at
   most 20. Preview JPEG is saved to `/tmp`, mode 0600. Untested through this
   connector until the relay is installed and paired; writes need the
   owner-armed lr-write lease.
@@ -173,8 +173,9 @@ Host screenshots and LR previews are temporary: `/tmp` only (`--out`
 elsewhere is refused), mode 0600, never stored in the workspace or memory,
 delete after use.
 
-The old `client/client.py` (VM-direct desktop + host/LR) remains in the repo
-until U13 deletes it; this helper is the host/LR path from U3 on.
+The old `client/client.py` VM-direct desktop path was deleted in U13;
+the last state containing it is tagged `vm-direct-last`. This helper is
+the host/LR path.
 
 Measured 2026-12-24 (Hong Kong to Pi via tailnet serve): status ~0.50s,
 full 1600x1000 screenshot ~1.50s / 519KB, region 400x100 ~1.20s / 17KB.

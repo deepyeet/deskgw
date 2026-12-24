@@ -21,8 +21,8 @@ deskgw user, hardened unit, nftables muse/muse2 egress drop to relay 58790 only,
 disk gate, pinned release SHA256. Bearer to vault, verify isolation, reboot no-lease.
 
 ## Acceptance
-VM: client starts/stops SSH tunnel, screenshot/click/type/wait, region crop, wrong
-cert refused, 3389 not tailnet-reachable, reboot recovers, no Yiyang step after script.
+VM: (VM-direct client deleted in U13, tag `vm-direct-last`) 3389 not
+tailnet-reachable, reboot recovers, no Yiyang step after script.
 Pi: muse cannot read state/socket/creds or reach 58790; reboot restores no lr-write lease.
 
 ## B3 installers + pairing (script-only, dry-run first)

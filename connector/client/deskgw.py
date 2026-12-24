@@ -1293,7 +1293,7 @@ class Helper:
                         "p95_s": pct(0.95)}
         return {"stats": out}
 
-    # -- Lightroom (ported from client.py) --------------------------------------
+    # -- Lightroom via gateway -------------------------------------------------
     def lr(self, cmd, args=()):
         if cmd == "status":
             doc, _dt = self._json_or_die("GET", "/v1/lr/status")

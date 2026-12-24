@@ -4,7 +4,7 @@ Host routes (/v1/host/*) need the client bearer + an owner-armed host lease;
 owner routes (/owner/*: live view + STOP) use a separate auth stub and the
 bearer does NOT authenticate there. Host is disabled unless configured.
 
-client.py --https/tailnet+bearer--> deskgw --bearer+signed grant--> lrcrelay
+deskgw.py helper --https/tailnet+bearer--> deskgw --bearer+signed grant--> lrcrelay
 
 Grant seam (frozen): gateway constructs the exact relay request body
 (canonical JSON), hashes those bytes into the grant, and sends the same
