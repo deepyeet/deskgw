@@ -1,0 +1,505 @@
+"""U3 helper tests against an in-process fake gateway (transport injected).
+
+Covers the chained-base contract: D2 (screen changed after the agent looked
+-> STALE_VIEW, zero clicks), click = 2 requests, NO_BASE, failed post-shot
+fetch clears base, auto-open once per lease then NEEDS_OPEN, BUSY/429 retry,
+batch connection error never retried, aim/stats/trace, Lightroom commands,
+install.py, and one regression test per earlier helper review finding
+(proxy refusal, host allowlist/redirect refusal, /tmp-only --out, 0600 +
+symlink refusal, client-side chord validation, black frame never a base,
+region shot never a base).
+"""
+import contextlib, io, json, os, stat, sys, tempfile, unittest
+from pathlib import Path
+
+# Load by path under a private name: `import deskgw` must keep resolving to
+# the gateway package, and putting client/ on sys.path would shadow it.
+import importlib.util
+_spec = importlib.util.spec_from_file_location(
+    "deskgw_helper", Path(__file__).resolve().parents[1] / "deskgw.py")
+deskgw = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(deskgw)
+Helper, HelperError = deskgw.Helper, deskgw.HelperError
+StateStore, TransportError = deskgw.StateStore, deskgw.TransportError
+
+
+def png_bytes(shade=200, size=(320, 200)):
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", size, (shade, shade, shade)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+class FakeGateway:
+    """Minimal gateway semantics: shots pin (screen version, epoch); a
+    batch whose base version/epoch is not current is STALE_VIEW and no
+    input is delivered."""
+    def __init__(self):
+        self.lease_id = "lease1"
+        self.state = "CLOSED"
+        self.epoch = 0
+        self.version = 1
+        self.shots = {}
+        self.counter = 0
+        self.requests = []
+        self.clicks = []
+        self.typed = []
+        self.opens = 0
+        self.batches = 0
+        self.busy_batch = 0
+        self.rate_screenshot = 0
+        self.fail_fetch = 0
+        self.black = False
+        self.conn_error_batch = False
+
+    def _shot(self, region=None):
+        self.counter += 1
+        sid = f"s_host_{self.counter:032x}"
+        self.shots[sid] = (self.version, self.epoch)
+        shade = 0 if self.black else 150 + (self.version % 8) * 10
+        size = (region[2], region[3]) if region else (320, 200)
+        return sid, png_bytes(shade, size)
+
+    def _json(self, code, doc):
+        return code, {}, json.dumps(doc).encode(), 0.001
+
+    def __call__(self, method, path, body=None, timeout=60):
+        self.requests.append((method, path))
+        body = body or {}
+        if path == "/v1/session/status":
+            return self._json(200, {"leases": {"leases": []}})
+        if path == "/v1/host/status":
+            return self._json(200, {
+                "enabled": True, "state": self.state, "epoch": self.epoch,
+                "lease": {"mode": "control", "lease_id": self.lease_id,
+                          "seconds_remaining": 600}})
+        if path == "/v1/host/session":
+            if body.get("action") == "open":
+                self.opens += 1
+                if self.state != "READY":
+                    self.epoch += 1
+                    self.state = "READY"
+                return self._json(200, {"state": "READY",
+                                        "epoch": self.epoch,
+                                        "lease_id": self.lease_id,
+                                        "mode": "control"})
+            self.state = "CLOSED"
+            return self._json(200, {"state": "CLOSED", "epoch": self.epoch})
+        if path == "/v1/host/screenshot" and method == "POST":
+            if self.rate_screenshot:
+                self.rate_screenshot -= 1
+                return self._json(429, {"error": "RATE_LIMITED"})
+            if self.state != "READY":
+                return self._json(409, {"error": "SESSION_NOT_READY"})
+            sid, data = self._shot(body.get("region"))
+            return 200, {"x-shot-id": sid, "x-shot-sha256": "a" * 64,
+                         "x-session-epoch": str(self.epoch)}, data, 0.001
+        if path.startswith("/v1/host/screenshot/"):
+            if self.fail_fetch:
+                self.fail_fetch -= 1
+                return self._json(404, {"error": "SHOT_NOT_FOUND"})
+            sid = path.rsplit("/", 1)[1]
+            if sid not in self.shots:
+                return self._json(404, {"error": "SHOT_NOT_FOUND"})
+            version, epoch = self.shots[sid]
+            shade = 0 if self.black else 150 + (version % 8) * 10
+            return 200, {"x-shot-id": sid,
+                         "x-session-epoch": str(epoch)}, \
+                png_bytes(shade), 0.001
+        if path == "/v1/host/ack":
+            self.shots.pop(body.get("shot_id"), None)
+            return self._json(200, {"ok": True})
+        if path == "/v1/host/batch":
+            self.batches += 1
+            if self.conn_error_batch:
+                raise TransportError("ConnectionResetError")
+            if self.busy_batch:
+                self.busy_batch -= 1
+                return self._json(409, {"error": "BUSY"})
+            if self.state != "READY":
+                return self._json(409, {"error": "SESSION_NOT_READY"})
+            base = self.shots.get(body.get("base_shot"))
+            if base != (self.version, self.epoch):
+                return self._json(409, {"error": "STALE_VIEW"})
+            for op in body["ops"]:
+                if op["op"] == "click":
+                    self.clicks.append((op["x"], op["y"]))
+                if op["op"] == "type":
+                    self.typed.append(op["text"])
+            self.version += 1
+            sid, _data = self._shot()
+            return self._json(200, {"completed_ops": len(body["ops"]),
+                                    "error": None, "shot_id": sid})
+        if path == "/v1/lr/status":
+            return self._json(200, {"ok": True, "catalog": "test"})
+        if path == "/v1/lr/search":
+            return self._json(200, {"results": [{"id": 7}],
+                                    "query": body.get("query")})
+        if path.startswith("/v1/lr/preview/"):
+            return 200, {"x-shot-id": "s_lr7"}, b"\xff\xd8\xff\xe0jpeg", 0.001
+        if path == "/v1/lr/develop-plan":
+            return self._json(200, {"plan_id": "plan1", "id": body["id"]})
+        if path == "/v1/lr/apply":
+            return self._json(200, {"receipt_id": "receipt1"})
+        if path == "/v1/lr/restore":
+            return self._json(200, {"ok": True})
+        if path == "/v1/lr/export":
+            return self._json(200, {"exported": body["ids"]})
+        return self._json(404, {"error": "UNKNOWN_OP"})
+
+
+class HelperTest(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="deskgw-u3-", dir="/tmp")
+        self.gw = FakeGateway()
+        self.sleeps = []
+        self.helper = self.make_helper()
+
+    def make_helper(self, session="default"):
+        return Helper(transport=self.gw,
+                      state=StateStore(session=session, root=self.root),
+                      sleep=self.sleeps.append)
+
+    def run_main(self, argv, helper=None):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = deskgw.main(argv, helper=helper or self.helper)
+        return code, json.loads(buf.getvalue())
+
+    def look(self):
+        return self.helper.screenshot()
+
+    # -- chained base ------------------------------------------------------
+    def test_d2_changed_screen_is_stale_with_zero_clicks(self):
+        info = self.look()                     # agent sees version 1
+        self.gw.version += 1                   # screen changes completely
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(10, 10)
+        self.assertEqual(cm.exception.error, "STALE_VIEW")
+        self.assertEqual(self.gw.clicks, [])   # zero input delivered
+        self.assertEqual(self.gw.batches, 1)   # never resent
+        # New shot returned with the error and stored as the next base.
+        self.assertTrue(cm.exception.extra["path"])
+        self.assertEqual(self.helper.state.load()["shot_id"],
+                         cm.exception.extra["shot_id"])
+        self.assertNotEqual(cm.exception.extra["shot_id"], info["shot_id"])
+        # Re-planned click on the recovered base succeeds and chains.
+        out = self.helper.click(10, 10)
+        self.assertEqual(self.gw.clicks, [(10, 10)])
+        self.assertEqual(self.helper.state.load()["shot_id"], out["shot_id"])
+
+    def test_click_makes_two_requests_not_four(self):
+        self.look()
+        before = len(self.gw.requests)
+        self.helper.click(5, 5)
+        self.assertEqual(len(self.gw.requests) - before, 2)  # batch+fetch
+        paths = [p for _m, p in self.gw.requests[before:]]
+        self.assertEqual(paths[0], "/v1/host/batch")
+        self.assertTrue(paths[1].startswith("/v1/host/screenshot/"))
+        # Chained: a second click needs no screenshot either.
+        before = len(self.gw.requests)
+        self.helper.key("ctrl+l")
+        self.assertEqual(len(self.gw.requests) - before, 2)
+
+    def test_no_base_refuses_with_zero_requests(self):
+        code, doc = self.run_main(["click", "1", "2"])
+        self.assertEqual(code, 1)
+        self.assertEqual(doc["error"], "NO_BASE")
+        self.assertEqual(self.gw.requests, [])
+        for argv in (["key", "esc"], ["type", "hi"],
+                     ["batch", "--ops", '[{"op":"move","x":1,"y":1}]']):
+            code, doc = self.run_main(argv)
+            self.assertEqual(doc["error"], "NO_BASE", argv)
+        self.assertEqual(self.gw.requests, [])
+
+    def test_explicit_base_shot_still_works_and_chains(self):
+        info = self.look()
+        other = self.make_helper("other")
+        out = other.click(3, 3, base_shot=info["shot_id"])
+        self.assertEqual(other.state.load()["shot_id"], out["shot_id"])
+
+    def test_failed_post_shot_fetch_clears_base(self):
+        self.look()
+        self.gw.fail_fetch = 1
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(1, 1)
+        self.assertEqual(cm.exception.error, "POST_SHOT_FETCH_FAILED")
+        self.assertIsNone(self.helper.state.load()["shot_id"])
+        code, doc = self.run_main(["click", "1", "1"])
+        self.assertEqual(doc["error"], "NO_BASE")
+
+    def test_sessions_have_separate_bases(self):
+        self.look()
+        other = self.make_helper("second-agent")
+        with self.assertRaises(HelperError) as cm:
+            other.click(1, 1)
+        self.assertEqual(cm.exception.error, "NO_BASE")
+
+    # -- auto-open once per lease -------------------------------------------
+    def test_second_auto_open_in_one_lease_needs_open(self):
+        self.look()
+        self.assertEqual(self.gw.opens, 1)
+        self.helper.close()
+        with self.assertRaises(HelperError) as cm:
+            self.helper.screenshot()
+        self.assertEqual(cm.exception.error, "NEEDS_OPEN")
+        self.assertEqual(self.gw.opens, 1)     # did not silently reopen
+        self.helper.open()                     # explicit open is the way
+        self.assertEqual(self.gw.opens, 2)
+        self.look()
+        self.helper.close()
+        with self.assertRaises(HelperError) as cm:
+            self.helper.screenshot()
+        self.assertEqual(cm.exception.error, "NEEDS_OPEN")
+
+    def test_new_lease_auto_opens_again(self):
+        self.look()
+        self.helper.close()
+        self.gw.lease_id = "lease2"
+        self.look()
+        self.assertEqual(self.gw.opens, 2)
+        self.assertEqual(self.helper.state.load()["opened_lease"], "lease2")
+
+    def test_batch_never_auto_opens(self):
+        self.look()
+        self.helper.close()
+        # Base was cleared by close; even with an explicit base, a batch
+        # against a closed session surfaces the error, opening nothing.
+        info_shot = "s_host_" + "0" * 31 + "1"
+        with self.assertRaises(HelperError):
+            self.helper.click(1, 1, base_shot=info_shot)
+        self.assertEqual(self.gw.opens, 1)
+
+    # -- retries / connection errors ------------------------------------------
+    def test_busy_and_429_retried_before_input(self):
+        self.look()
+        self.gw.busy_batch = 2
+        self.helper.click(1, 1)
+        self.assertEqual(self.gw.clicks, [(1, 1)])  # applied exactly once
+        self.assertEqual(self.gw.batches, 3)
+        self.gw.rate_screenshot = 2
+        self.look()
+        self.assertTrue(self.sleeps)  # backoff happened
+
+    def test_busy_exhaustion_surfaces_error(self):
+        self.look()
+        self.gw.busy_batch = 10
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(1, 1)
+        self.assertEqual(cm.exception.error, "BUSY")
+        self.assertEqual(self.gw.batches, 4)   # 1 try + 3 retries
+        self.assertEqual(self.gw.clicks, [])
+
+    def test_batch_connection_error_never_retried_and_clears_base(self):
+        self.look()
+        self.gw.conn_error_batch = True
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(1, 1)
+        self.assertEqual(cm.exception.error, "CONNECTION_ERROR")
+        self.assertTrue(cm.exception.extra["outcome_unknown"])
+        self.assertEqual(self.gw.batches, 1)
+        self.assertIsNone(self.helper.state.load()["shot_id"])
+
+    # -- aim / stats / trace -----------------------------------------------------
+    def test_aim_is_local_crop_with_crosshair(self):
+        self.look()
+        before = len(self.gw.requests)
+        out = self.helper.aim(100, 80, size=160)
+        self.assertEqual(len(self.gw.requests), before)  # no capture/input
+        self.assertEqual(out["dimensions"], [160, 160])
+        self.assertEqual(out["origin"], [20, 0])
+        self.assertEqual(oct(os.stat(out["path"]).st_mode)[-3:], "600")
+        from PIL import Image
+        im = Image.open(out["path"]).convert("RGB")
+        cx, cy = out["crosshair"]
+        self.assertEqual(im.getpixel((cx, cy)), (255, 0, 0))
+        # Base unchanged.
+        self.assertEqual(self.helper.state.load()["shot_id"], out["shot_id"])
+
+    def test_trace_never_contains_typed_text_or_coords(self):
+        self.look()
+        code, _doc = self.run_main(["type", "secret-typed-text"])
+        self.assertEqual(code, 0)
+        trace = Path(self.helper.state.trace_path).read_text()
+        self.assertNotIn("secret-typed-text", trace)
+        self.assertNotIn("320", trace)
+        rec = [json.loads(l) for l in trace.splitlines()][-1]
+        self.assertEqual(rec["cmd"], "type")
+        self.assertIsNone(rec["error"])
+        stats = self.helper.stats()["stats"]
+        self.assertEqual(stats["type"]["count"], 1)
+        self.assertIn("p50_s", stats["type"])
+        self.assertIn("p95_s", stats["type"])
+
+    # -- Lightroom ----------------------------------------------------------------
+    def test_lightroom_commands(self):
+        self.assertTrue(self.helper.lr("status")["ok"])
+        self.assertEqual(self.helper.lr("search", ("beach",))["query"],
+                         "beach")
+        prev = self.helper.lr("preview", ("7",))
+        self.assertTrue(Path(prev["path"]).exists())
+        self.assertEqual(oct(os.stat(prev["path"]).st_mode)[-3:], "600")
+        settings = Path(self.root) / "settings.json"
+        settings.write_text(json.dumps({"Exposure2012": 0.5}))
+        plan = self.helper.lr("plan", ("7", str(settings)))
+        self.assertEqual(plan["plan_id"], "plan1")
+        self.assertEqual(self.helper.lr("apply", ("plan1",))["receipt_id"],
+                         "receipt1")
+        self.assertTrue(self.helper.lr("restore", ("receipt1",))["ok"])
+        self.assertEqual(self.helper.lr("export", ("7", "8"))["exported"],
+                         [7, 8])
+        before = len(self.gw.requests)
+        for cmd, args in (("preview", ("/etc/passwd",)),
+                          ("export", tuple(str(i) for i in range(21)))):
+            with self.assertRaises(HelperError):
+                self.helper.lr(cmd, args)
+        self.assertEqual(len(self.gw.requests), before)  # refused locally
+
+    # -- state file hygiene ---------------------------------------------------------
+    def test_state_dir_and_file_modes_and_symlink_refusal(self):
+        self.look()
+        store = self.helper.state
+        self.assertEqual(oct(os.stat(store.dir).st_mode)[-3:], "700")
+        self.assertEqual(oct(os.stat(store.path).st_mode)[-3:], "600")
+        doc = json.loads(Path(store.path).read_text())
+        self.assertEqual(set(doc), {"shot_id", "epoch", "image_path",
+                                    "opened_lease"})
+        os.unlink(store.path)
+        os.symlink("/tmp", store.path)
+        with self.assertRaises(HelperError) as cm:
+            store.load()
+        self.assertEqual(cm.exception.error, "STATE_REFUSED")
+        with self.assertRaises(HelperError):
+            store.save({"shot_id": None})
+
+    def test_ack_of_base_clears_it(self):
+        info = self.look()
+        self.helper.ack(info["shot_id"])
+        self.assertIsNone(self.helper.state.load()["shot_id"])
+
+    def test_bench_does_not_clobber_base(self):
+        info = self.look()
+        out = self.helper.bench(shots=1)
+        self.assertEqual(len(out["bench"]), 3)
+        self.assertEqual(self.helper.state.load()["shot_id"], info["shot_id"])
+        self.helper.click(2, 2)  # chained base still valid
+
+    # -- regression tests for the 7 earlier review findings -------------------------
+    def test_regression_no_proxy_refused(self):
+        transport = deskgw.HttpTransport()
+        old = {k: os.environ.pop(k, None)
+               for k in ("HTTPS_PROXY", "https_proxy")}
+        try:
+            with self.assertRaises(HelperError) as cm:
+                transport("GET", "/v1/session/status")
+            self.assertEqual(cm.exception.error, "NO_PROXY")
+        finally:
+            for k, v in old.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_regression_host_allowlist_and_redirect_refused(self):
+        with self.assertRaises(HelperError) as cm:
+            deskgw.HttpTransport(base="https://evil.example.com:8443")
+        self.assertEqual(cm.exception.error, "HOST_NOT_ALLOWED")
+        with self.assertRaises(RuntimeError):
+            deskgw.NoRedirect().redirect_request(None, None, 302, "", {},
+                                                 "https://evil.example.com/")
+
+    def test_regression_out_must_be_under_tmp(self):
+        with self.assertRaises(HelperError) as cm:
+            self.helper.screenshot(out="/home/user/shot.png")
+        self.assertEqual(cm.exception.error, "BAD_OUT")
+        self.assertEqual(self.gw.requests, [])
+
+    def test_regression_shot_0600_and_symlink_out_refused(self):
+        info = self.look()
+        self.assertEqual(oct(os.stat(info["path"]).st_mode)[-3:], "600")
+        link = os.path.join("/tmp", f"deskgw-link-{os.getpid()}.png")
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink("/tmp/deskgw-target.png", link)
+        try:
+            with self.assertRaises(HelperError):
+                self.helper.screenshot(out=link)
+        finally:
+            os.unlink(link)
+
+    def test_regression_bad_chord_and_control_text_refused_locally(self):
+        self.look()
+        before = len(self.gw.requests)
+        for argv in (["key", "win+r"], ["key", "foo"], ["key", "ctrl+ctrl"],
+                     ["type", "bad\x1btext"]):
+            code, doc = self.run_main(argv)
+            self.assertEqual(code, 1, argv)
+            self.assertIn(doc["error"], ("BAD_CHORD", "BAD_TYPE_TEXT"))
+        self.assertEqual(len(self.gw.requests), before)  # nothing sent
+        self.assertEqual(self.gw.clicks, [])
+
+    def test_regression_black_frame_never_becomes_base(self):
+        self.gw.black = True
+        info = self.helper.screenshot()
+        self.assertTrue(info["black_frame"])
+        self.assertFalse(info["base_stored"])
+        self.assertIsNone(self.helper.state.load()["shot_id"])
+        code, doc = self.run_main(["click", "1", "1"])
+        self.assertEqual(doc["error"], "NO_BASE")
+
+    def test_regression_region_shot_never_replaces_base(self):
+        info = self.look()
+        region = self.helper.screenshot(region=[0, 0, 80, 50])
+        self.assertFalse(region["base_stored"])
+        self.assertEqual(self.helper.state.load()["shot_id"], info["shot_id"])
+        self.helper.click(4, 4)  # full-shot base still chains
+
+
+    def test_ctrl_alt_delete_and_unknown_fields_refused_locally(self):
+        self.look()
+        before = len(self.gw.requests)
+        for argv in (["key", "ctrl+alt+delete"],
+                     ["batch", "--ops",
+                      '[{"op":"click","x":1,"y":1,"shell":true}]'],
+                     ["batch", "--ops", '[{"op":"click","x":"1","y":1}]']):
+            code, doc = self.run_main(argv)
+            self.assertEqual(code, 1, argv)
+        self.assertEqual(len(self.gw.requests), before)
+
+    def test_dark_region_is_not_reshot(self):
+        self.look()
+        self.gw.black = True
+        region = self.helper.screenshot(region=[0, 0, 80, 50])
+        self.assertEqual(region["attempts"], 1)
+        self.assertTrue(region["black_frame"])
+
+
+class InstallTest(unittest.TestCase):
+    def test_install_diff_atomic_and_version(self):
+        _spec = importlib.util.spec_from_file_location(
+            "deskgw_install",
+            Path(__file__).resolve().parents[1] / "install.py")
+        install = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(install)
+        dest = Path(tempfile.mkdtemp(prefix="deskgw-install-", dir="/tmp"))
+        out = io.StringIO()
+        changed = install.install(dest, commit="a" * 40, out=out)
+        self.assertEqual(len(changed), 3)
+        self.assertIn("update", out.getvalue())
+        self.assertTrue((dest / "bin/deskgw.py").exists())
+        self.assertTrue(os.access(dest / "bin/deskgw.py", os.X_OK))
+        self.assertTrue((dest / "CONNECTOR.md").exists())
+        self.assertEqual((dest / "VERSION").read_text().strip(), "a" * 40)
+        self.assertEqual(list(dest.rglob(".install-*")), [])  # no temp left
+        # Second run: no changes, no diff.
+        out = io.StringIO()
+        self.assertEqual(install.install(dest, commit="a" * 40, out=out), [])
+        self.assertIn("unchanged", out.getvalue())
+        # Dry run after a tamper: diff shown, file untouched.
+        (dest / "VERSION").write_text("old\n")
+        out = io.StringIO()
+        install.install(dest, commit="b" * 40, dry_run=True, out=out)
+        self.assertIn("would update", out.getvalue())
+        self.assertEqual((dest / "VERSION").read_text(), "old\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

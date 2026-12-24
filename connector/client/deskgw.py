@@ -1,0 +1,950 @@
+#!/usr/bin/env python3
+"""deskgw connector helper: host RDP view/control + Lightroom via Pi gateway.
+
+Chained base shots (U3): the helper remembers the last full-size, non-black
+shot it returned to the agent (per DESKGW_SESSION) and uses it as the
+stale-check base for click/key/type/batch. It never takes a fresh screenshot
+to use as its own base -- that would compare now with now and defeat the
+gateway stale-view check. With no remembered shot, input commands fail with
+NO_BASE and send nothing. On STALE_VIEW a new shot is taken, stored as the
+next base, and returned with the error; the batch is never resent.
+
+Automatic session open happens once per lease_id. After a later close the
+helper returns NEEDS_OPEN (the owner may be back at the PC); an explicit
+`open` command re-opens. BUSY/429 are retried (refused before any input);
+a connection error on a batch is never retried and clears the base.
+
+Commands:
+  status | host-status       lease/session status (JSON)
+  open | close               explicit RDP session open/close
+  screenshot [--region x,y,w,h] [--out PATH] [--no-open]
+  batch --ops '[{...}]' | --ops-file FILE [--base-shot ID] [--out PATH]
+  click X Y [--button B] [--count N] [--base-shot ID] [--out PATH]
+  key CHORD | type TEXT      one-op batches (chained base)
+  ack SHOT_ID                delete a cached shot gateway-side
+  aim X Y [--size 160]       local zoom crop of last shot, crosshair, no input
+  bench [--shots N]          latency; does not clobber the chained base
+  stats                      p50/p95 per command from the local trace
+  lr status|search [QUERY]|preview ID|plan ID SETTINGS.json|
+     apply PLAN_ID|restore RECEIPT_ID|export ID...
+
+Screenshots are host screen captures: /tmp only, mode 0600, delete after use.
+Never print or log the credential; it is a surrogate swapped in on egress.
+The trace records command name, timings and error code only -- never typed
+text, coordinates or images.
+"""
+import argparse, json, os, re, stat, sys, time, urllib.error, urllib.parse
+import urllib.request
+
+BASE = "https://raspberrypi.tail1d4696.ts.net:8443"
+HOST = "raspberrypi.tail1d4696.ts.net"
+SHOT_RE = re.compile(r"^s_host_[0-9a-f]{32}$")
+SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8"
+# Errors after which the remembered base can no longer be trusted.
+CLEAR_BASE_ERRORS = {"OUTCOME_UNKNOWN", "SESSION_LOST", "STOPPED",
+                     "LEASE_REQUIRED", "KILLED", "HOST_DISABLED"}
+
+
+class HelperError(Exception):
+    """Error with a stable code; payload is printed as one JSON object."""
+    def __init__(self, error, http=None, **extra):
+        super().__init__(error)
+        self.error = error
+        self.http = http
+        self.extra = extra
+
+    def payload(self):
+        out = {"error": self.error, **self.extra}
+        if self.http is not None:
+            out = {"http": self.http, **out}
+        return out
+
+
+class TransportError(Exception):
+    """Connection-level failure: outcome of a batch is unknown."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        raise RuntimeError("redirect refused")
+
+
+class HttpTransport:
+    """Real transport: surrogate credential via egress proxy, host pinned.
+
+    Refuses without a proxy (the surrogate swap path), refuses redirects,
+    and only ever talks to the allowlisted gateway host.
+    """
+    def __init__(self, base=BASE, host=HOST):
+        parsed = urllib.parse.urlsplit(base)
+        if parsed.scheme != "https" or (parsed.hostname or "") != host:
+            raise HelperError("HOST_NOT_ALLOWED",
+                              detail="gateway host is not allowlisted")
+        self.base = base.rstrip("/")
+        self.host = host
+
+    def __call__(self, method, path, body=None, timeout=60):
+        # Imported lazily: only present on the Muse VM, and tests inject
+        # a fake transport instead of touching credentials/proxy at all.
+        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import add_surrogate_to_request
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            self.base + path, data=data, method=method,
+            headers={"Content-Type": "application/json"})
+        add_surrogate_to_request(req, "custom.deskgw",
+                                 allowed_hosts=[self.host])
+        proxy_env = (os.environ.get("HTTPS_PROXY")
+                     or os.environ.get("https_proxy") or "")
+        if not proxy_env:
+            raise HelperError(
+                "NO_PROXY",
+                detail="HTTPS_PROXY unset: refusing direct connection "
+                       "(surrogate swap path required)")
+        handlers = [NoRedirect(), urllib.request.ProxyHandler(
+            {"https": proxy_env.rsplit(":", 1)[0] + ":3130"})]
+        opener = urllib.request.build_opener(*handlers)
+        t0 = time.monotonic()
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return (r.status,
+                        {k.lower(): v for k, v in r.headers.items()},
+                        r.read(), time.monotonic() - t0)
+        except urllib.error.HTTPError as e:
+            return (e.code, {k.lower(): v for k, v in e.headers.items()},
+                    e.read(), time.monotonic() - t0)
+        except Exception as e:
+            raise TransportError(type(e).__name__) from None
+
+
+class StateStore:
+    """Per-session chained-base state + trace, 0700 dir / 0600 files.
+
+    ${XDG_RUNTIME_DIR:-/tmp}/deskgw-<uid>/<DESKGW_SESSION or "default">.json
+    Fields: shot_id, epoch, image_path, opened_lease. Symlinks refused.
+    Two agents must use different DESKGW_SESSION values, or one agent's
+    look becomes the other's base.
+    """
+    def __init__(self, session=None, root=None):
+        session = session or os.environ.get("DESKGW_SESSION") or "default"
+        if not SESSION_RE.match(session):
+            raise HelperError("BAD_SESSION",
+                              detail="DESKGW_SESSION must match "
+                                     "[A-Za-z0-9_-]{1,64}")
+        self.session = session
+        if root is None:
+            root = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+            if not os.path.isabs(root) or not os.path.isdir(root):
+                root = "/tmp"
+        self.dir = os.path.join(root, f"deskgw-{os.getuid()}")
+        self.path = os.path.join(self.dir, session + ".json")
+        self.trace_path = os.path.join(self.dir, session + ".trace.jsonl")
+
+    def _ensure_dir(self):
+        try:
+            st = os.lstat(self.dir)
+        except FileNotFoundError:
+            os.mkdir(self.dir, 0o700)
+            st = os.lstat(self.dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise HelperError("STATE_DIR_REFUSED",
+                              detail="state dir is a symlink or not a dir")
+        if st.st_uid != os.getuid():
+            raise HelperError("STATE_DIR_REFUSED",
+                              detail="state dir not owned by current user")
+        if (st.st_mode & 0o777) != 0o700:
+            os.chmod(self.dir, 0o700)
+
+    def load(self):
+        empty = {"shot_id": None, "epoch": None, "image_path": None,
+                 "opened_lease": None}
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return empty
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise HelperError("STATE_REFUSED",
+                              detail="state file is a symlink or not regular")
+        try:
+            with open(self.path, "rb") as f:
+                doc = json.loads(f.read().decode())
+        except Exception:
+            raise HelperError("STATE_CORRUPT",
+                              detail="state file unreadable; delete it and "
+                                     "take a fresh screenshot") from None
+        if not isinstance(doc, dict):
+            raise HelperError("STATE_CORRUPT", detail="state is not an object")
+        return {k: doc.get(k) for k in empty}
+
+    def save(self, state):
+        self._ensure_dir()
+        try:
+            st = os.lstat(self.path)
+            if stat.S_ISLNK(st.st_mode):
+                raise HelperError("STATE_REFUSED",
+                                  detail="state file is a symlink")
+        except FileNotFoundError:
+            pass
+        fd, tmp = _mkstemp(self.dir, prefix=".state-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(state, f, sort_keys=True)
+                f.write("\n")
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def update(self, **fields):
+        state = self.load()
+        state.update(fields)
+        self.save(state)
+        return state
+
+    def clear_base(self):
+        return self.update(shot_id=None, epoch=None, image_path=None)
+
+    def trace(self, record):
+        """Append one JSON line: name/timings/error only, never content."""
+        try:
+            self._ensure_dir()
+            try:
+                st = os.lstat(self.trace_path)
+                if stat.S_ISLNK(st.st_mode):
+                    return
+            except FileNotFoundError:
+                pass
+            fd = os.open(self.trace_path,
+                         os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                         | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "a") as f:
+                f.write(json.dumps(record, sort_keys=True) + "\n")
+        except Exception:
+            pass  # trace must never break the command it describes
+
+    def read_trace(self):
+        try:
+            st = os.lstat(self.trace_path)
+            if stat.S_ISLNK(st.st_mode):
+                return []
+            with open(self.trace_path) as f:
+                return [json.loads(line) for line in f if line.strip()]
+        except Exception:
+            return []
+
+
+def _mkstemp(directory, prefix, suffix):
+    import tempfile
+    return tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=directory)
+
+
+def _err_doc(raw):
+    try:
+        doc = json.loads(raw or b"{}")
+        return doc if isinstance(doc, dict) else {"error": "NON_JSON"}
+    except Exception:
+        return {"error": "NON_JSON"}
+
+
+def _slim(doc):
+    if not isinstance(doc, dict):
+        return {"result": str(doc)[:200]}
+    return {k: (v[:80] + "..." if isinstance(v, str) and len(v) > 80 else v)
+            for k, v in doc.items()}
+
+
+def parse_region(text):
+    try:
+        r = [int(v) for v in text.split(",")]
+    except (ValueError, AttributeError):
+        raise HelperError("BAD_REGION", detail="bad --region x,y,w,h") \
+            from None
+    if len(r) != 4 or r[0] < 0 or r[1] < 0 or r[2] <= 0 or r[3] <= 0:
+        raise HelperError("BAD_REGION", detail="bad --region x,y,w,h")
+    return r
+
+
+def png_dimensions(png):
+    if len(png) >= 24 and png[:8] == PNG_MAGIC and png[12:16] == b"IHDR":
+        return [int.from_bytes(png[16:20], "big"),
+                int.from_bytes(png[20:24], "big")]
+    return None
+
+
+def is_black_frame(png):
+    """First frame after connect can be black+cursor; detect near-black."""
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(png)).convert("L").resize((64, 40))
+        px = list(im.getdata())
+        return sum(1 for p in px if p > 24) / len(px) < 0.01
+    except Exception:
+        return False
+
+
+def validate_out(out):
+    if out and not os.path.abspath(out).startswith("/tmp/"):
+        raise HelperError("BAD_OUT",
+                          detail="host screenshots: --out must be under /tmp")
+
+
+def save_image(data, out=None, magic=PNG_MAGIC, prefix="deskgw-host-",
+               suffix=".png"):
+    validate_out(out)
+    if not data.startswith(magic):
+        raise HelperError("BAD_IMAGE",
+                          detail="gateway returned unexpected image body")
+    if out:
+        try:
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                         | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as e:
+            raise HelperError("BAD_OUT",
+                              detail=f"cannot write --out: {e.strerror}") \
+                from None
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        return out
+    fd, path = _mkstemp("/tmp", prefix=prefix, suffix=suffix)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return path
+
+
+def normalize_ops(ops):
+    """Client-side validation so a typo never reaches the gateway (where a
+    refused op can currently revoke the lease as OUTCOME_UNKNOWN)."""
+    if not isinstance(ops, list) or not (1 <= len(ops) <= 20):
+        raise HelperError("BAD_OPS", detail="ops must be a JSON list of 1..20")
+    out = []
+    for op in ops:
+        if not isinstance(op, dict) or "op" not in op:
+            raise HelperError("BAD_OPS", detail=f"bad op: {op!r}")
+        op = dict(op)
+        kind = op["op"]
+        if kind == "click":
+            op.setdefault("button", "left")
+            op.setdefault("count", 1)
+            if op["button"] not in ("left", "right", "middle") \
+                    or op["count"] not in (1, 2):
+                raise HelperError("BAD_OPS", detail="bad click button/count")
+        elif kind == "scroll":
+            op.setdefault("dx", 0)
+            op.setdefault("dy", 0)
+        elif kind == "wait_change":
+            op.setdefault("timeout_ms", 5000)
+        elif kind == "wait_stable":
+            op.setdefault("quiet_ms", 400)
+            op.setdefault("timeout_ms", 10000)
+        elif kind == "key":
+            alias = {"escape": "esc", "return": "enter", "del": "delete",
+                     "pgup": "pageup", "pgdn": "pagedown",
+                     "control": "ctrl"}
+            allowed = {"ctrl", "alt", "shift", "enter", "esc", "tab",
+                       "space", "backspace", "delete", "home", "end",
+                       "pageup", "pagedown", "up", "down", "left",
+                       "right"} | {chr(c) for c in range(97, 123)} \
+                | {str(d) for d in range(10)}
+            parts = [alias.get(x, x)
+                     for x in str(op.get("chord", "")).lower().split("+")]
+            if set(parts) == {"ctrl", "alt", "delete"}:
+                raise HelperError("BAD_CHORD",
+                                  detail="ctrl+alt+delete refused")
+            if not parts or len(set(parts)) != len(parts) \
+                    or any(x not in allowed for x in parts):
+                raise HelperError(
+                    "BAD_CHORD",
+                    detail=f"bad chord {op.get('chord')!r}: allowed keys "
+                           f"{sorted(allowed)} (esc not escape)")
+            op["chord"] = "+".join(parts)
+        elif kind == "type":
+            text = op.get("text")
+            if not isinstance(text, str) or not (1 <= len(text) <= 4096):
+                raise HelperError("BAD_OPS", detail="bad type text")
+            bad = [c for c in text
+                   if (ord(c) < 0x20 and c not in "\n\r\t")
+                   or ord(c) == 0x7f or 0xd800 <= ord(c) <= 0xdfff]
+            if bad:
+                raise HelperError(
+                    "BAD_TYPE_TEXT",
+                    detail="type text contains control/surrogate characters")
+        elif kind not in ("move", "drag"):
+            raise HelperError("BAD_OPS", detail=f"unknown op {kind!r}")
+        fields = {"move": {"op", "x", "y"},
+                  "click": {"op", "x", "y", "button", "count"},
+                  "drag": {"op", "x", "y", "x2", "y2"},
+                  "scroll": {"op", "x", "y", "dx", "dy"},
+                  "type": {"op", "text"}, "key": {"op", "chord"},
+                  "wait_change": {"op", "timeout_ms"},
+                  "wait_stable": {"op", "quiet_ms", "timeout_ms"}}[kind]
+        if set(op) != fields:
+            raise HelperError(
+                "BAD_OPS",
+                detail=f"{kind} fields must be exactly {sorted(fields)}")
+        for k in ("x", "y", "x2", "y2", "dx", "dy",
+                  "timeout_ms", "quiet_ms"):
+            if k in op and (isinstance(op[k], bool)
+                            or not isinstance(op[k], int)):
+                raise HelperError("BAD_OPS", detail=f"bad {k}")
+        out.append(op)
+    return out
+
+
+class Helper:
+    """Library layer; the CLI below is a thin command dispatch over it."""
+
+    def __init__(self, transport=None, state=None, sleep=time.sleep):
+        self.transport = transport if transport is not None \
+            else HttpTransport()
+        self.state = state if state is not None else StateStore()
+        self.sleep = sleep
+        self.requests = 0
+
+    # -- transport with BUSY/429 retry ------------------------------------
+    def call(self, method, path, body=None, timeout=60):
+        """Retry BUSY/RATE_LIMITED/429 up to 3 times with backoff: both are
+        refused before any input runs. Connection errors are never retried
+        here; the caller decides what an unknown outcome means."""
+        delay = 0.25
+        for attempt in range(4):
+            self.requests += 1
+            status, headers, raw, dt = self.transport(
+                method, path, body, timeout)
+            error = _err_doc(raw).get("error") if status != 200 else None
+            if attempt < 3 and (status == 429
+                                or error in ("BUSY", "RATE_LIMITED")):
+                self.sleep(delay)
+                delay *= 2
+                continue
+            return status, headers, raw, dt
+
+    def call_json(self, method, path, body=None, timeout=60):
+        status, _h, raw, dt = self.call(method, path, body, timeout)
+        return status, _err_doc(raw), dt
+
+    def _json_or_die(self, method, path, body=None, timeout=60):
+        status, doc, dt = self.call_json(method, path, body, timeout)
+        if status != 200:
+            raise HelperError(doc.get("error", "GATEWAY_ERROR"),
+                              http=status, elapsed_s=round(dt, 3))
+        return doc, dt
+
+    # -- status / session ---------------------------------------------------
+    def status(self):
+        doc, dt = self._json_or_die("GET", "/v1/session/status")
+        return {"http": 200, "elapsed_s": round(dt, 3), **_slim(doc)}
+
+    def host_status(self):
+        doc, dt = self._json_or_die("GET", "/v1/host/status")
+        return {"http": 200, "elapsed_s": round(dt, 3), **_slim(doc)}
+
+    def open(self):
+        doc, dt = self._json_or_die("POST", "/v1/host/session",
+                                    {"action": "open"})
+        state = self.state.load()
+        fields = {"opened_lease": doc.get("lease_id")
+                  or state.get("opened_lease")}
+        # A newly opened session has a new epoch: the old base is stale.
+        # Idempotent open of the same epoch keeps the chained base.
+        if state.get("shot_id") and str(doc.get("epoch")) != \
+                str(state.get("epoch")):
+            fields.update(shot_id=None, epoch=None, image_path=None)
+        self.state.update(**fields)
+        return {"http": 200, "elapsed_s": round(dt, 3), **_slim(doc)}
+
+    def close(self):
+        doc, dt = self._json_or_die("POST", "/v1/host/session",
+                                    {"action": "close"})
+        # Keep opened_lease: auto-open already happened for this lease, so
+        # the next look must be an explicit open (NEEDS_OPEN), not silent.
+        self.state.clear_base()
+        return {"http": 200, "elapsed_s": round(dt, 3), **_slim(doc)}
+
+    def _ensure_open_once(self):
+        status, doc, _dt = self.call_json("GET", "/v1/host/status")
+        if status != 200:
+            raise HelperError(doc.get("error", "GATEWAY_ERROR"),
+                              http=status)
+        lease_id = None
+        if status == 200 and isinstance(doc.get("lease"), dict):
+            lease_id = doc["lease"].get("lease_id")
+        state = self.state.load()
+        if lease_id and state.get("opened_lease") == lease_id:
+            raise HelperError(
+                "NEEDS_OPEN",
+                detail="session was already auto-opened once for this "
+                       "lease and later closed; run explicit `open` if "
+                       "the owner is not at the PC")
+        opened, _dt = self._json_or_die("POST", "/v1/host/session",
+                                        {"action": "open"})
+        self.state.update(opened_lease=opened.get("lease_id") or lease_id)
+        return opened
+
+    def ack(self, shot_id):
+        doc, _dt = self._json_or_die("POST", "/v1/host/ack",
+                                     {"shot_id": shot_id})
+        if self.state.load().get("shot_id") == shot_id:
+            self.state.clear_base()
+        return {"http": 200, **_slim(doc)}
+
+    def _ack_quiet(self, shot_id):
+        if shot_id:
+            try:
+                self.call_json("POST", "/v1/host/ack", {"shot_id": shot_id})
+            except Exception:
+                pass
+
+    # -- screenshot -----------------------------------------------------------
+    def screenshot(self, region=None, out=None, auto_open=True,
+                   store_base=True):
+        validate_out(out)
+        body = {"region": region} if region else {}
+        t0 = time.monotonic()
+        status, headers, raw, _dt = self.call(
+            "POST", "/v1/host/screenshot", body)
+        opened = False
+        if status == 409 and auto_open \
+                and _err_doc(raw).get("error") == "SESSION_NOT_READY":
+            self._ensure_open_once()
+            opened = True
+            for _ in range(5):
+                self.sleep(0.5)
+                status, headers, raw, _dt = self.call(
+                    "POST", "/v1/host/screenshot", body)
+                if status != 409:
+                    break
+        if status != 200:
+            raise HelperError(_err_doc(raw).get("error", "GATEWAY_ERROR"),
+                              http=status)
+        attempts = 1
+        while region is None and is_black_frame(raw) and attempts < 4:
+            self._ack_quiet(headers.get("x-shot-id"))
+            self.sleep(1.0)
+            status, headers, raw, _dt = self.call(
+                "POST", "/v1/host/screenshot", body)
+            if status != 200:
+                raise HelperError(
+                    _err_doc(raw).get("error", "GATEWAY_ERROR"), http=status)
+            attempts += 1
+        shot_id = headers.get("x-shot-id")
+        if not shot_id:
+            raise HelperError("NO_SHOT_ID",
+                              detail="gateway screenshot missing X-Shot-Id")
+        path = save_image(raw, out)
+        black = is_black_frame(raw)
+        base_stored = False
+        if region is None and store_base:
+            if black:
+                # Only a full-size, non-black shot the agent saw may become
+                # the base; a black frame also invalidates any older base.
+                self.state.clear_base()
+            else:
+                epoch = headers.get("x-session-epoch")
+                self.state.update(
+                    shot_id=shot_id,
+                    epoch=int(epoch) if str(epoch).isdigit() else epoch,
+                    image_path=path)
+                base_stored = True
+        return {"shot_id": shot_id, "path": path, "bytes": len(raw),
+                "sha256": headers.get("x-shot-sha256"),
+                "epoch": headers.get("x-session-epoch"), "region": region,
+                "dimensions": png_dimensions(raw),
+                "opened_session": opened, "attempts": attempts,
+                "black_frame": black, "base_stored": base_stored,
+                "elapsed_s": round(time.monotonic() - t0, 3)}
+
+    # -- batch / input --------------------------------------------------------
+    def _resolve_base(self, base_shot):
+        if base_shot:
+            if not SHOT_RE.match(base_shot):
+                raise HelperError("BAD_BASE_SHOT",
+                                  detail="--base-shot must be s_host_<32 hex>")
+            return base_shot
+        state = self.state.load()
+        if state.get("shot_id") and SHOT_RE.match(state["shot_id"]):
+            return state["shot_id"]
+        raise HelperError(
+            "NO_BASE",
+            detail="no remembered shot for this session; take a screenshot "
+                   "first (input is never based on a fresh unseen shot)")
+
+    def batch(self, ops, base_shot=None, out=None):
+        validate_out(out)
+        ops = normalize_ops(ops)
+        base = self._resolve_base(base_shot)
+        t0 = time.monotonic()
+        wait_s = sum(op.get("timeout_ms", 0) for op in ops
+                     if op["op"] in ("wait_change", "wait_stable")) / 1000.0
+        try:
+            status, doc, dt = self.call_json(
+                "POST", "/v1/host/batch", {"base_shot": base, "ops": ops},
+                timeout=60 + wait_s)
+        except TransportError as e:
+            # Never retried: the batch may have run. Base is untrusted now.
+            self.state.clear_base()
+            raise HelperError("CONNECTION_ERROR", outcome_unknown=True,
+                              detail=f"batch outcome unknown ({e}); "
+                                     "base cleared, look before acting") \
+                from None
+        if status != 200:
+            error = doc.get("error", "GATEWAY_ERROR")
+            if error == "STALE_VIEW":
+                # Re-plan at once: fresh shot becomes the new base, the
+                # batch is NOT resent (zero input was delivered).
+                self.state.clear_base()
+                try:
+                    info = self.screenshot()
+                except HelperError as rec:
+                    raise HelperError("STALE_VIEW", http=status,
+                                      recovery_error=rec.error) from None
+                raise HelperError("STALE_VIEW", http=status,
+                                  shot_id=info["shot_id"], path=info["path"],
+                                  bytes=info["bytes"], epoch=info["epoch"],
+                                  dimensions=info["dimensions"],
+                                  base_stored=info["base_stored"])
+            if error in CLEAR_BASE_ERRORS:
+                self.state.clear_base()
+            raise HelperError(error, http=status)
+        if not isinstance(doc, dict):
+            self.state.clear_base()
+            raise HelperError("NON_JSON_BATCH", http=status)
+        result = {**doc, "base_shot": base,
+                  "batch_elapsed_s": round(dt, 3)}
+        shot_id = doc.get("shot_id")
+        if not shot_id:
+            self.state.clear_base()
+            result["base_stored"] = False
+        else:
+            sid = urllib.parse.quote(shot_id, safe="")
+            try:
+                s2, _h, raw, dt2 = self.call(
+                    "GET", f"/v1/host/screenshot/{sid}")
+            except TransportError:
+                s2, raw, dt2 = 0, b"", 0.0
+            result["fetch_elapsed_s"] = round(dt2, 3)
+            if s2 == 200 and raw.startswith(PNG_MAGIC) \
+                    and is_black_frame(raw):
+                self.state.clear_base()
+                result.update(path=save_image(raw, out), bytes=len(raw),
+                              base_stored=False,
+                              total_elapsed_s=round(
+                                  time.monotonic() - t0, 3))
+                raise HelperError(
+                    "POST_SHOT_BLACK",
+                    **{k: v for k, v in result.items() if k != "error"})
+            if s2 == 200 and raw.startswith(PNG_MAGIC):
+                result["path"] = save_image(raw, out)
+                result["bytes"] = len(raw)
+                epoch = _h.get("x-session-epoch")
+                if epoch is None:
+                    epoch = self.state.load().get("epoch")
+                self.state.update(
+                    shot_id=shot_id,
+                    epoch=int(epoch) if str(epoch).isdigit() else epoch,
+                    image_path=result["path"])
+                result["base_stored"] = True
+            else:
+                # A failed post-shot fetch clears the base: the screen may
+                # have changed and the agent has not seen it.
+                self.state.clear_base()
+                result["base_stored"] = False
+                result["fetch_http"] = s2
+                result["fetch_error"] = _err_doc(raw).get("error") \
+                    if s2 else "CONNECTION_ERROR"
+                result["total_elapsed_s"] = round(time.monotonic() - t0, 3)
+                raise HelperError("POST_SHOT_FETCH_FAILED",
+                                  **{k: v for k, v in result.items()
+                                     if k != "error"})
+        result["total_elapsed_s"] = round(time.monotonic() - t0, 3)
+        if doc.get("error"):
+            raise HelperError(doc["error"],
+                              **{k: v for k, v in result.items()
+                                 if k != "error"})
+        return result
+
+    def click(self, x, y, button="left", count=1, base_shot=None, out=None):
+        return self.batch([{"op": "click", "x": x, "y": y, "button": button,
+                            "count": count}], base_shot, out)
+
+    def key(self, chord, base_shot=None, out=None):
+        return self.batch([{"op": "key", "chord": chord}], base_shot, out)
+
+    def type_text(self, text, base_shot=None, out=None):
+        return self.batch([{"op": "type", "text": text}], base_shot, out)
+
+    # -- local tools ------------------------------------------------------------
+    def aim(self, x, y, size=160):
+        """Zoomed crop of the last shot with a crosshair. No capture, no
+        input, base unchanged. Coordinates stay in full-screen space."""
+        if size < 16 or size > 2000:
+            raise HelperError("BAD_SIZE", detail="--size must be 16..2000")
+        state = self.state.load()
+        path = state.get("image_path")
+        if not path or not state.get("shot_id"):
+            raise HelperError("NO_BASE",
+                              detail="no remembered shot to aim from; "
+                                     "take a screenshot first")
+        if not os.path.abspath(path).startswith("/tmp/") \
+                or os.path.islink(path) or not os.path.isfile(path):
+            raise HelperError("NO_BASE",
+                              detail="remembered image is gone; take a "
+                                     "fresh screenshot")
+        try:
+            from PIL import Image, ImageDraw
+        except Exception:
+            raise HelperError("AIM_UNAVAILABLE",
+                              detail="Pillow required for aim") from None
+        im = Image.open(path).convert("RGB")
+        w, h = im.size
+        if not (0 <= x < w and 0 <= y < h):
+            raise HelperError("BAD_COORDS",
+                              detail=f"aim point outside {w}x{h} shot")
+        half = size // 2
+        x0 = min(max(0, x - half), max(0, w - size))
+        y0 = min(max(0, y - half), max(0, h - size))
+        crop = im.crop((x0, y0, min(w, x0 + size), min(h, y0 + size)))
+        draw = ImageDraw.Draw(crop)
+        cx, cy = x - x0, y - y0
+        for color, inset in (("black", 1), ("red", 0)):
+            draw.line([(0, cy - inset), (crop.width, cy - inset)],
+                      fill=color)
+            draw.line([(cx - inset, 0), (cx - inset, crop.height)],
+                      fill=color)
+        fd, out_path = _mkstemp("/tmp", prefix="deskgw-aim-", suffix=".png")
+        with os.fdopen(fd, "wb") as f:
+            crop.save(f, "PNG")
+        return {"path": out_path, "origin": [x0, y0],
+                "dimensions": list(crop.size), "aim": [x, y],
+                "crosshair": [cx, cy], "shot_id": state["shot_id"]}
+
+    def bench(self, shots=3):
+        rows = []
+        doc, dt = self._json_or_die("GET", "/v1/session/status")
+        rows.append({"bench": "status", "http": 200,
+                     "elapsed_s": round(dt, 3)})
+        for i in range(shots):
+            # store_base=False: bench shots are acked/deleted and must not
+            # clobber the agent's chained base.
+            info = self.screenshot(out=f"/tmp/deskgw-bench-{i}.png",
+                                   store_base=False)
+            rows.append({"bench": f"screenshot-{i}", **info})
+            self._ack_quiet(info["shot_id"])
+            os.unlink(info["path"])
+        info = self.screenshot(region=[0, 900, 400, 100],
+                               out="/tmp/deskgw-bench-region.png",
+                               store_base=False)
+        rows.append({"bench": "region-400x100", **info})
+        self._ack_quiet(info["shot_id"])
+        os.unlink(info["path"])
+        return {"bench": rows}
+
+    def stats(self):
+        by_cmd = {}
+        for rec in self.state.read_trace():
+            if isinstance(rec.get("elapsed_s"), (int, float)) \
+                    and rec.get("cmd"):
+                by_cmd.setdefault(rec["cmd"], []).append(rec["elapsed_s"])
+        out = {}
+        for cmd, values in sorted(by_cmd.items()):
+            values.sort()
+            def pct(p):
+                idx = min(len(values) - 1,
+                          max(0, int(p * len(values) + 0.999999) - 1))
+                return round(values[idx], 3)
+            out[cmd] = {"count": len(values), "p50_s": pct(0.50),
+                        "p95_s": pct(0.95)}
+        return {"stats": out}
+
+    # -- Lightroom (ported from client.py) --------------------------------------
+    def lr(self, cmd, args=()):
+        if cmd == "status":
+            doc, _dt = self._json_or_die("GET", "/v1/lr/status")
+            return doc
+        if cmd == "search":
+            doc, _dt = self._json_or_die(
+                "POST", "/v1/lr/search", {"query": args[0] if args else ""})
+            return doc
+        if cmd == "preview":
+            if not str(args[0]).isdigit():
+                raise HelperError("BAD_ID", detail="numeric id only")
+            status, headers, raw, _dt = self.call(
+                "GET", f"/v1/lr/preview/{args[0]}")
+            if status != 200:
+                raise HelperError(_err_doc(raw).get("error", "GATEWAY_ERROR"),
+                                  http=status)
+            path = save_image(raw, magic=JPEG_MAGIC,
+                              prefix="deskgw-lr-", suffix=".jpg")
+            return {"shot_id": headers.get("x-shot-id"), "path": path,
+                    "bytes": len(raw)}
+        if cmd in ("plan", "develop-plan"):
+            if not str(args[0]).isdigit():
+                raise HelperError("BAD_ID", detail="numeric id only")
+            with open(args[1]) as f:
+                settings = json.load(f)
+            doc, _dt = self._json_or_die(
+                "POST", "/v1/lr/develop-plan",
+                {"id": int(args[0]), "settings": settings})
+            return doc
+        if cmd == "apply":
+            doc, _dt = self._json_or_die("POST", "/v1/lr/apply",
+                                         {"plan_id": args[0]})
+            return doc
+        if cmd == "restore":
+            doc, _dt = self._json_or_die("POST", "/v1/lr/restore",
+                                         {"receipt_id": args[0]})
+            return doc
+        if cmd == "export":
+            if not all(str(i).isdigit() for i in args) or len(args) > 20:
+                raise HelperError("BAD_ID",
+                                  detail="numeric ids, at most 20")
+            doc, _dt = self._json_or_die(
+                "POST", "/v1/lr/export", {"ids": [int(i) for i in args]})
+            return doc
+        raise HelperError("BAD_LR_CMD", detail=f"unknown lr command {cmd!r}")
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="deskgw.py")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    sub.add_parser("host-status")
+    sub.add_parser("open")
+    sub.add_parser("close")
+    p = sub.add_parser("screenshot")
+    p.add_argument("--region")
+    p.add_argument("--out")
+    p.add_argument("--no-open", action="store_true")
+    p = sub.add_parser("batch")
+    p.add_argument("--ops")
+    p.add_argument("--ops-file")
+    p.add_argument("--base-shot")
+    p.add_argument("--out")
+    p = sub.add_parser("click")
+    p.add_argument("x", type=int)
+    p.add_argument("y", type=int)
+    p.add_argument("--button", default="left")
+    p.add_argument("--count", type=int, default=1)
+    p.add_argument("--base-shot")
+    p.add_argument("--out")
+    p = sub.add_parser("key")
+    p.add_argument("chord")
+    p.add_argument("--base-shot")
+    p.add_argument("--out")
+    p = sub.add_parser("type")
+    p.add_argument("text")
+    p.add_argument("--base-shot")
+    p.add_argument("--out")
+    p = sub.add_parser("ack")
+    p.add_argument("shot_id")
+    p = sub.add_parser("aim")
+    p.add_argument("x", type=int)
+    p.add_argument("y", type=int)
+    p.add_argument("--size", type=int, default=160)
+    p = sub.add_parser("bench")
+    p.add_argument("--shots", type=int, default=3)
+    sub.add_parser("stats")
+    p = sub.add_parser("lr")
+    lr = p.add_subparsers(dest="lr_cmd", required=True)
+    lr.add_parser("status")
+    q = lr.add_parser("search")
+    q.add_argument("query", nargs="?", default="")
+    q = lr.add_parser("preview")
+    q.add_argument("id")
+    for name in ("plan", "develop-plan"):
+        q = lr.add_parser(name)
+        q.add_argument("id")
+        q.add_argument("settings")
+    q = lr.add_parser("apply")
+    q.add_argument("plan_id")
+    q = lr.add_parser("restore")
+    q.add_argument("receipt_id")
+    q = lr.add_parser("export")
+    q.add_argument("ids", nargs="+")
+    return ap
+
+
+def _dispatch(helper, a):
+    if a.cmd == "status":
+        return helper.status()
+    if a.cmd == "host-status":
+        return helper.host_status()
+    if a.cmd == "open":
+        return helper.open()
+    if a.cmd == "close":
+        return helper.close()
+    if a.cmd == "screenshot":
+        return helper.screenshot(
+            region=parse_region(a.region) if a.region else None,
+            out=a.out, auto_open=not a.no_open)
+    if a.cmd == "batch":
+        if bool(a.ops) == bool(a.ops_file):
+            raise HelperError(
+                "BAD_OPS",
+                detail="batch needs exactly one of --ops / --ops-file")
+        text = a.ops if a.ops else open(a.ops_file).read()
+        return helper.batch(json.loads(text), a.base_shot, a.out)
+    if a.cmd == "click":
+        return helper.click(a.x, a.y, a.button, a.count, a.base_shot, a.out)
+    if a.cmd == "key":
+        return helper.key(a.chord, a.base_shot, a.out)
+    if a.cmd == "type":
+        return helper.type_text(a.text, a.base_shot, a.out)
+    if a.cmd == "ack":
+        return helper.ack(a.shot_id)
+    if a.cmd == "aim":
+        return helper.aim(a.x, a.y, a.size)
+    if a.cmd == "bench":
+        return helper.bench(a.shots)
+    if a.cmd == "stats":
+        return helper.stats()
+    if a.cmd == "lr":
+        args = {"status": (), "search": (a.query,), "preview": (a.id,),
+                "plan": (a.id, a.settings),
+                "develop-plan": (a.id, a.settings),
+                "apply": (a.plan_id,), "restore": (a.receipt_id,),
+                "export": tuple(a.ids)}[a.lr_cmd]
+        return helper.lr(a.lr_cmd, args)
+    raise HelperError("BAD_CMD", detail=str(a.cmd))
+
+
+def main(argv=None, helper=None):
+    a = build_parser().parse_args(argv)
+    cmd = a.cmd if a.cmd != "lr" else f"lr-{a.lr_cmd}"
+    t0 = time.monotonic()
+    error = None
+    try:
+        helper = helper if helper is not None else Helper()
+        result = _dispatch(helper, a)
+        print(json.dumps(result))
+        return 0
+    except HelperError as e:
+        error = e.error
+        print(json.dumps(e.payload()))
+        return 1
+    except (OSError, ValueError) as e:
+        error = "LOCAL_ERROR"
+        print(json.dumps({"error": error, "detail": str(e)[:200]}))
+        return 1
+    finally:
+        # Trace: name/timings/error/request count only. Never text, coords,
+        # paths or images.
+        try:
+            store = helper.state if helper is not None else StateStore()
+            store.trace({"cmd": cmd,
+                         "elapsed_s": round(time.monotonic() - t0, 3),
+                         "error": error,
+                         "requests": getattr(helper, "requests", None)})
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

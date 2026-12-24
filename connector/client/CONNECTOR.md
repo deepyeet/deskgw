@@ -1,37 +1,125 @@
-# Connector (v3 draft, not deployed)
+# Deskgw
 
-VM desktop: muse-owned, client -> desklib -> ironrdp-agent through SSH tunnel
-client starts/stops itself (DESKLIB_SSH_HOST/USER/PORT/LOCAL_PORT/IDENTITY_FILE/
-SSH_BINARY, DESKLIB_BINARY/USERNAME/CERT_SHA256/PASSWORD_FILE). No deskgw/lease.
-Lightroom: client -> deskgw (Pi) -> lrcrelay -> plugin; bearer vault surrogate
-DESKGW_BEARER, DESKGW_URL https tailnet-pinned.
-Host desktop: client -> deskgw host API, owner-armed lease only (view/control;
-client cannot arm). Disabled unless gateway host_rdp.enabled (default off).
+- `custom.deskgw` connects Muse to the deskgw gateway on the Pi through
+  Tailscale serve HTTPS at `https://raspberrypi.tail1d4696.ts.net:8443`,
+  proxying to gateway `127.0.0.1:58791`. It authenticates with the registered
+  `api_key` credential as a bearer token, swapped in on egress by the proxy;
+  the helper never sees or prints it. The credential already exists in secure
+  storage, verified by `credentials.request_api_access` returning
+  `already_connected` on 2026-12-24.
 
-## Commands
+- Helper source lives in the deskgw repo at `connector/client/deskgw.py`
+  (U3). Install into this connector directory with
+  `python3 connector/client/install.py --dest ~/workspace/custom-connectors/custom.deskgw`
+  — it shows a diff, copies `bin/deskgw.py` + this file atomically, and
+  writes the source commit to `VERSION`. Do not edit the installed copy;
+  edit the repo and reinstall.
+
+## Connect
+
+- Reuse these details to reconnect:
+
+```json
+{
+  "provider": "deskgw",
+  "auth_scheme": "api_key",
+  "placement": "bearer_header",
+  "api_hosts": ["raspberrypi.tail1d4696.ts.net"]
+}
 ```
-client.py desktop screenshot vm [--region x,y,w,h] [--out path.png]
-client.py desktop batch vm ops.json [--region x,y,w,h] [--out path.png]
-client.py desktop session host open|close|status
-client.py desktop screenshot host [--region x,y,w,h]   # no --out, ever
-client.py desktop batch host ops.json                  # control lease
-client.py desktop ack [host] SHOT_ID
-client.py lr status|search|preview|develop-plan|apply|restore|export ...
-```
 
-## Retention
-VM shots (s_vm_*): tmpfs 0700/0600, TTL 24h reaper, ack deletes; --out explicitly
-saves (workspace allowed). LR previews + host shots (s_host_*): tmpfs-only
-(hard error if not tmpfs) 0600, TTL 10min, no --out. Host TTL is enforced by
-the reaper on next client invocation; session close acks all host shots
-(gateway + local). Viewed images enter model conversation regardless of TTL.
+- Tailscale serve on the Pi was configured as root with
+  `tailscale serve --bg --https=8443 http://127.0.0.1:58791`.
+  Unauthenticated status through serve returns 401, verified 2026-12-24.
+  Serve config persistence across Pi reboot is untested. The Ansible role
+  should own this eventually.
 
-## Rules
-Batch validation is canonical desklib.validate_batch (client delegates).
-Batch <=20, base_shot required, win/meta/super/cmd chords refused.
-No session/arm commands: real-catalog lr-write lease is owner-only via
-deskgwctl on Pi (see deskgw/README.md); client gets LEASE_REQUIRED without it.
-LR numeric IDs only, export <=20, no remove/delete/reset/import/undo.
-Region crop validates bounds against actual PNG (Pillow).
-Host batch: exact schema (base_shot s_host_*, ops with exact fields), stale-view
-check gateway-side; typed text never audited (lengths only).
+- The tailnet policy must grant `tag:principal-yiyang-muse` to `raspberrypi`
+  on `tcp:8443`. Without that grant the authenticated call fails at the
+  network layer with a closed connection, observed 2026-12-24.
+
+## Chained base shots (the important part)
+
+Input is stale-checked gateway-side against a base shot. The helper
+remembers the last full-size, non-black shot it returned to the agent and
+uses it as the base for the next `click`/`key`/`type`/`batch`; the post-shot
+becomes the next base. It never screenshots first to manufacture a base —
+that compared now with now and silently disabled the stale check.
+
+- State: `${XDG_RUNTIME_DIR:-/tmp}/deskgw-<uid>/<DESKGW_SESSION or
+  "default">.json` (dir 0700, file 0600, symlinks refused). Fields: last
+  shot id, epoch, image path, `opened_lease`. Two agents must set different
+  `DESKGW_SESSION` values, or one agent's look becomes the other's base.
+- No remembered shot: input commands fail `NO_BASE` and send nothing. Take a
+  `screenshot` first. `--base-shot ID` overrides explicitly.
+- `STALE_VIEW`: nothing was clicked. The helper takes a new shot, stores it
+  as the base, returns its path with the error, exit 1. Re-plan from that
+  image; never blindly resend.
+- Region shots and black frames never become the base. A failed post-shot
+  fetch clears the base (the screen may have changed unseen).
+- Automatic session open happens once per lease. After a later close,
+  `screenshot` returns `NEEDS_OPEN` — the owner may be back at the PC, and
+  opening takes their console. Run explicit `open` only when that is
+  intended. Input commands never auto-open.
+- `BUSY`/`429` are retried up to 3 times with backoff (refused before any
+  input). A connection error on a batch is never retried: outcome unknown,
+  base cleared, look before acting.
+- A trace (`<session>.trace.jsonl` beside the state) records command name,
+  elapsed time, error code and request count only — never typed text,
+  coordinates or images. `stats` prints p50/p95 per command from it.
+
+## Helper commands
+
+`python3 ~/workspace/custom-connectors/custom.deskgw/bin/deskgw.py <cmd>` —
+all output is one JSON object; exit nonzero on error.
+
+- `status` / `host-status` — lease + session state with timing. Run first.
+  401 means the credential did not arrive or is wrong; a closed connection
+  means the tailnet grant or serve is missing.
+- `open` / `close` — explicit RDP session control; open is idempotent and
+  keeps the chained base only if the epoch is unchanged. Close clears the
+  base and does not reset the once-per-lease auto-open.
+- `screenshot [--region x,y,w,h] [--out /tmp/...] [--no-open]` — auto-opens
+  a closed session once per lease, re-shoots past a black first frame,
+  prints `shot_id`/`path`/`bytes`/`dimensions`/`base_stored`/`elapsed_s`.
+  Default path is a unique `/tmp/deskgw-host-*.png`, mode 0600. Delete after
+  use. Only while a host view/control lease is armed by the owner on the Pi
+  with `deskgwctl arm host`.
+- `batch --ops '[{...}]'` or `--ops-file FILE [--base-shot ID] [--out
+  /tmp/...]` — ops: `move/click/drag/scroll/type/key/wait_change/
+  wait_stable`. Click `button`/`count`, scroll `dx`/`dy`, and wait timeouts
+  default when omitted. Prints `completed_ops`/`error`/`shot_id`/`path` plus
+  per-stage timings. Prefer `--ops-file` for typed text (argv is visible in
+  `ps`).
+- `click X Y`, `key CHORD`, `type TEXT` — one-op batch conveniences on the
+  chained base (2 requests: batch + post-shot fetch). Chords use `esc` not
+  `escape` (alias accepted), e.g. `key ctrl+l`; invalid chords and control
+  characters in typed text are rejected client-side before any input — an
+  invalid op reaching the gateway can revoke the lease as OUTCOME_UNKNOWN,
+  so never bypass the helper validation.
+- `aim X Y [--size 160]` — local zoom crop of the remembered shot with a
+  crosshair at X,Y; no capture, no input, base unchanged. Use to check a
+  click point before clicking.
+- `ack SHOT_ID` — delete a cached shot gateway-side; acking the remembered
+  base clears it.
+- `bench [--shots N]` — status/screenshot/region latency; shots acked and
+  deleted, chained base untouched.
+- `stats` — p50/p95 elapsed per command from the trace.
+- `lr status|search [QUERY]|preview ID|plan ID SETTINGS.json|apply PLAN_ID|
+  restore RECEIPT_ID|export ID...` — Lightroom through the same gateway and
+  credential (ported from the old `client.py`). Numeric IDs only, export at
+  most 20. Preview JPEG is saved to `/tmp`, mode 0600. Untested through this
+  connector until the relay is installed and paired; writes need the
+  owner-armed lr-write lease.
+
+Host screenshots and LR previews are temporary: `/tmp` only (`--out`
+elsewhere is refused), mode 0600, never stored in the workspace or memory,
+delete after use.
+
+The old `client/client.py` (VM-direct desktop + host/LR) remains in the repo
+until U13 deletes it; this helper is the host/LR path from U3 on.
+
+Measured 2026-12-24 (Hong Kong to Pi via tailnet serve): status ~0.50s,
+full 1600x1000 screenshot ~1.50s / 519KB, region 400x100 ~1.20s / 17KB.
+With chained bases an act-and-see cycle is 2 requests (batch + post-shot
+fetch), down from 4.
