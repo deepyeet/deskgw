@@ -13,13 +13,32 @@ class H(BaseHTTPRequestHandler):
         b=json.dumps(obj).encode(); self.send_response(code); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         if self.headers.get("Authorization")!="Bearer testtoken": return self._j({"error":"auth"},403)
-        if "/screenshot" in self.path:
+        if self.path.startswith("/v1/host/screenshot/"):
+            self.send_response(200); self.send_header("Content-Type","image/png")
+            self.send_header("X-Shot-Id",self.path.rsplit("/",1)[1])
+            self.send_header("Content-Length",str(len(PNG))); self.end_headers()
+            self.wfile.write(PNG)
+        elif self.path=="/v1/host/status":
+            self._j({"enabled":True,"state":"READY","epoch":1,"lease":None})
+        elif "/screenshot" in self.path:
             self.send_response(200); self.send_header("Content-Type","image/png"); self.send_header("X-Shot-Id","s_1"); self.send_header("Content-Length",str(len(PNG))); self.end_headers(); self.wfile.write(PNG)
         elif "/preview/" in self.path:
             b=b"\xff\xd8fake"; self.send_response(200); self.send_header("X-Shot-Id","s_lr7"); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b)
         else: self._j({"ok":True,"path":self.path})
     def do_POST(self):
         body=json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
+        if self.path=="/v1/host/screenshot":
+            sid="s_host_"+"a"*32
+            self.send_response(200); self.send_header("Content-Type","image/png")
+            self.send_header("X-Shot-Id",sid); self.send_header("X-Shot-Sha256","b"*64)
+            self.send_header("X-Session-Epoch","1")
+            self.send_header("Content-Length",str(len(PNG))); self.end_headers()
+            self.wfile.write(PNG); return
+        if self.path=="/v1/host/batch":
+            return self._j({"completed_ops":len(body.get("ops",[])),"error":None,
+                            "shot_id":"s_host_"+"c"*32,"shot_sha256":"d"*64})
+        if self.path.startswith("/v1/host/"):
+            return self._j({"ok":True,"state":"READY","echo":body})
         self._j({"ok":True,"echo":body})
 
 class T(unittest.TestCase):
@@ -56,7 +75,7 @@ class T(unittest.TestCase):
         sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
         from desklib.imaging import png_size
         self.assertEqual(png_size(Path(outp).read_bytes()),(30,20))
-        self.assertEqual(client.main(["desktop","screenshot","vm","--region","60,40,30,20"]),1)
+        self.assertEqual(client.main(["desktop","screenshot","vm","--region","1590,990,30,20"]),1)
     def test_reaper_ttl(self):
         p=Path(client.save_image("s_old",PNG)); old=time.time()-601; os.utime(p,(old,old))
         self.assertGreaterEqual(client.reap(),1); self.assertFalse(p.exists())
@@ -107,5 +126,40 @@ class T(unittest.TestCase):
         os.environ["DESKGW_SHOT_DIR"]="/home/x/workspace/shots"
         with self.assertRaises(client.ClientError): client.shot_dir()
         os.environ["DESKGW_SHOT_DIR"]=tempfile.mkdtemp(prefix="deskgw-test-",dir="/tmp")
+
+class HostClient(unittest.TestCase):
+    setUpClass=classmethod(lambda cls: T.setUpClass())
+    def test_host_commands(self):
+        self.assertEqual(client.main(["desktop","session","host","status"]),0)
+        self.assertEqual(client.main(["desktop","session","host","open"]),0)
+        self.assertEqual(client.main(["desktop","screenshot","host"]),0)
+        sid="s_host_"+"a"*32
+        p=Path(os.environ["DESKGW_SHOT_DIR"])/(sid+".png")
+        self.assertTrue(p.exists())
+        self.assertEqual(oct(p.stat().st_mode)[-3:],"600")
+        # --out refused for host, never workspace
+        self.assertEqual(client.main(["desktop","screenshot","host",
+                                      "--out","/tmp/x.png"]),1)
+        ops=Path(tempfile.mkdtemp(dir="/tmp"))/"ops.json"
+        ops.write_text(json.dumps({"base_shot":sid,"ops":[
+            {"op":"move","x":1,"y":1}]}))
+        self.assertEqual(client.main(["desktop","batch","host",str(ops)]),0)
+        self.assertTrue((Path(os.environ["DESKGW_SHOT_DIR"])/
+                         ("s_host_"+"c"*32+".png")).exists())
+        self.assertEqual(client.main(["desktop","ack","host",sid]),0)
+        self.assertFalse(p.exists())
+        # close acks remaining host shots locally
+        self.assertEqual(client.main(["desktop","session","host","close"]),0)
+        self.assertEqual(list(Path(os.environ["DESKGW_SHOT_DIR"]).glob("s_host_*.png")),[])
+    def test_host_tmpfs_hard_error(self):
+        # non-tmpfs shot dir: hard error for host-class saves, warning only else
+        orig=client._is_tmpfs
+        client._is_tmpfs=lambda p: False
+        try:
+            with self.assertRaises(client.ClientError):
+                client.save_image("s_host_"+"e"*32,PNG,require_tmpfs=True)
+            client.save_image("s_vm_ok",PNG)  # VM path still warns only
+        finally:
+            client._is_tmpfs=orig
 
 if __name__=="__main__": unittest.main()

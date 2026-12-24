@@ -14,7 +14,7 @@ ssh password auth remains off). Muse retrieves it via ssh into DESKLIB_PASSWORD_
 After first boot: remove seed drive + delete seed.vhdx (tailnet key inside), baseline checkpoint.
 `u7-vm-setup.sh [--dry-run]` is the in-VM equivalent/repair path (no --pi-ip in v3).
 
-## Track B Pi deskgw (Lightroom only; host RDP deferred)
+## Track B Pi deskgw (Lightroom; host RDP implemented, disabled by default)
 Ansible role `../ansible/deskgw/` via deepyeet/ansible PR (owner applies;
 no root installer script). Check: `ansible-playbook site.yml --check --diff --tags deskgw`.
 deskgw user, hardened unit, nftables muse/muse2 egress drop to relay 58790 only,

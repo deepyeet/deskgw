@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Client: VM desktop direct via desklib+SSH tunnel (muse-owned, no lease);
-Lightroom via deskgw. VM shots TTL 24h, --out may save; LR previews tmpfs 0600 TTL 600s."""
+Lightroom + host desktop via deskgw (host lease-gated, owner-armed only).
+VM shots TTL 24h, --out may save; LR/host shots tmpfs 0600 TTL 600s, no --out.
+Host TTL is enforced by the reaper on next client invocation + ack-on-close;
+a viewed screenshot enters the model conversation regardless of file TTL."""
 import argparse, ipaddress, json, os, re, stat, sys, time, urllib.parse, urllib.request, urllib.error
 from pathlib import Path
 
@@ -9,7 +12,23 @@ SHOT_RE=re.compile(r"^s_[A-Za-z0-9_-]{1,64}$")
 
 class ClientError(Exception): pass
 
-def shot_dir():
+def _is_tmpfs(path):
+    """True iff the longest matching mount for path is tmpfs."""
+    try:
+        mounts=[]
+        for line in Path("/proc/mounts").read_text().splitlines():
+            parts=line.split()
+            if len(parts)>2: mounts.append((parts[1],parts[2]))
+    except Exception:
+        return False
+    rp=str(Path(os.path.realpath(path)))
+    best=None
+    for mp,fstype in mounts:
+        if rp==mp or rp.startswith(mp.rstrip("/")+"/"):
+            if best is None or len(mp)>len(best[0]): best=(mp,fstype)
+    return bool(best and best[1]=="tmpfs")
+
+def shot_dir(require_tmpfs=False):
     base=os.environ.get("DESKGW_SHOT_DIR")
     if base:
         p=Path(base)
@@ -31,11 +50,10 @@ def shot_dir():
     st=p.lstat()
     if stat.S_ISLNK(st.st_mode) or st.st_uid!=os.getuid() or (st.st_mode&0o777)!=0o700:
         raise ClientError("shot dir verification failed")
-    try:
-        mounts=Path("/proc/mounts").read_text()
-        if not any(line.split()[1] in ("/tmp",str(p)) and line.split()[2]=="tmpfs" for line in mounts.splitlines() if len(line.split())>2):
-            print("warning: shot dir may not be tmpfs",file=sys.stderr)
-    except Exception: pass
+    if not _is_tmpfs(p):
+        if require_tmpfs:
+            raise ClientError("shot dir is not tmpfs (required for host/LR shots)")
+        print("warning: shot dir may not be tmpfs",file=sys.stderr)
     return p
 
 def reap(now=None):
@@ -48,7 +66,7 @@ def reap(now=None):
         except FileNotFoundError: pass
     return n
 
-def save_image(shot_id,data,ext="png",out=None):
+def save_image(shot_id,data,ext="png",out=None,require_tmpfs=False):
     if not SHOT_RE.match(shot_id): raise ClientError("bad shot_id")
     if len(data)>MAX_IMG: raise ClientError("image too large")
     if ext=="png" and not data.startswith(b"\x89PNG"): raise ClientError("not png")
@@ -60,7 +78,7 @@ def save_image(shot_id,data,ext="png",out=None):
             raise ClientError("--out must be .png in existing dir")
         if p.is_symlink(): raise ClientError("--out symlink refused")
     else:
-        p=shot_dir()/f"{shot_id}.{ext}"
+        p=shot_dir(require_tmpfs=require_tmpfs)/f"{shot_id}.{ext}"
     fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,"wb") as f: f.write(data)
     os.chmod(p,0o600)
@@ -111,20 +129,24 @@ class Gateway:
         # vault surrogate injected via env by connector runtime; never argv/log
         self.token=token if token is not None else os.environ.get("DESKGW_BEARER","")
         self.opener=opener or urllib.request.build_opener(NoRedirect())
-    def call(self,method,path,body=None):
+    def call(self,method,path,body=None,timeout=30):
         data=json.dumps(body).encode() if body is not None else None
         req=urllib.request.Request(self.base+path,data=data,method=method,
             headers={"Content-Type":"application/json",**( {"Authorization":f"Bearer {self.token}"} if self.token else {})})
         try:
-            with self.opener.open(req,timeout=30) as r:
+            with self.opener.open(req,timeout=timeout) as r:
                 raw=r.read(MAX_IMG+1); ctype=r.headers.get_content_type()
                 return r.status,ctype,raw,dict(r.headers)
         except urllib.error.HTTPError as e:
-            raise ClientError(f"gateway {e.code}") from None
+            detail=""
+            try:
+                detail=json.loads(e.read() or b"{}").get("error","")
+            except Exception: pass
+            raise ClientError(f"gateway {e.code} {detail}".strip()) from None
         except Exception as e:
             raise ClientError(f"gateway unreachable: {type(e).__name__}") from None
-    def json(self,method,path,body=None):
-        _,_,raw,_=self.call(method,path,body)
+    def json(self,method,path,body=None,timeout=30):
+        _,_,raw,_=self.call(method,path,body,timeout=timeout)
         return json.loads(raw or b"{}")
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -177,12 +199,53 @@ def desktop_direct(a):
     print(json.dumps(out)); return 0
 
 
+
+def desktop_host(a):
+    """Host desktop via deskgw: bearer + owner-armed lease (no arm here).
+    --out refused; shots tmpfs-only TTL 600s; close acks all host shots."""
+    if getattr(a,"out",None): raise ClientError("--out refused for host shots")
+    g=Gateway()
+    if a.cmd=="session":
+        if a.action=="status": out=g.json("GET","/v1/host/status")
+        else: out=g.json("POST","/v1/host/session",{"action":a.action})
+        if a.action=="close":
+            acked=0
+            for f in list(shot_dir(require_tmpfs=True).glob("s_host_*.png")):
+                try: g.json("POST","/v1/host/ack",{"shot_id":f.stem})
+                except ClientError: pass
+                acked+=ack(f.stem)
+            out={**out,"acked_local":acked}
+        print(json.dumps(out)); return 0
+    if a.cmd=="screenshot":
+        body={}
+        if a.region:
+            try: body["region"]=[int(v) for v in a.region.split(",")]
+            except ValueError: raise ClientError("bad --region x,y,w,h") from None
+            if len(body["region"])!=4: raise ClientError("bad --region x,y,w,h")
+        _,_,raw,h=g.call("POST","/v1/host/screenshot",body)
+        sid=h.get("X-Shot-Id","")
+        out={"shot_id":sid,"path":save_image(sid,raw,require_tmpfs=True),
+             "sha256":h.get("X-Shot-Sha256"),"epoch":h.get("X-Session-Epoch"),
+             "retention":"600s-tmpfs"}
+        print(json.dumps(out)); return 0
+    if a.cmd=="batch":
+        if getattr(a,"region",None): raise ClientError("--region not supported for host batch")
+        doc=json.loads(Path(a.ops).read_text())
+        out=g.json("POST","/v1/host/batch",doc,timeout=90)  # batch deadline 60s
+        if out.get("shot_id"):
+            _,_,raw,h=g.call("GET",f"/v1/host/screenshot/{out['shot_id']}")
+            out={**out,"path":save_image(out["shot_id"],raw,require_tmpfs=True),
+                 "retention":"600s-tmpfs"}
+        print(json.dumps(out)); return 0 if not out.get("error") else 1
+    raise ClientError(f"unknown host cmd {a.cmd}")
+
 def main(argv=None):
     ap=argparse.ArgumentParser(prog="client.py"); sub=ap.add_subparsers(dest="group",required=True)
     d=sub.add_parser("desktop"); ds=d.add_subparsers(dest="cmd",required=True)
     p=ds.add_parser("screenshot"); p.add_argument("target"); p.add_argument("--region"); p.add_argument("--out")
     p=ds.add_parser("batch"); p.add_argument("target"); p.add_argument("ops"); p.add_argument("--region"); p.add_argument("--out")
-    p=ds.add_parser("ack"); p.add_argument("shot_id")
+    p=ds.add_parser("ack"); p.add_argument("shot_id",nargs="+")  # SHOT_ID | host SHOT_ID
+    p=ds.add_parser("session"); p.add_argument("target"); p.add_argument("action",choices=["open","close","status"])
     lr=sub.add_parser("lr"); ls=lr.add_subparsers(dest="cmd",required=True)
     ls.add_parser("status")
     p=ls.add_parser("search"); p.add_argument("query",nargs="?",default="")
@@ -195,7 +258,20 @@ def main(argv=None):
     try:
         reap()
         if a.group=="desktop" and a.cmd=="ack":
-            print(json.dumps({"acked":ack(a.shot_id)})); return 0
+            # ack SHOT_ID, or ack host SHOT_ID (gateway + local delete)
+            sid=a.shot_id[-1]
+            if len(a.shot_id)>2 or (len(a.shot_id)==2 and a.shot_id[0]!="host"):
+                raise ClientError("usage: ack [host] SHOT_ID")
+            gateway_acked=None
+            if sid.startswith("s_host_"):
+                try: gateway_acked=Gateway().json("POST","/v1/host/ack",{"shot_id":sid})
+                except ClientError: gateway_acked={"error":"gateway ack failed"}
+            print(json.dumps({"acked":ack(sid),"gateway":gateway_acked})); return 0
+        if a.group=="desktop" and a.cmd=="session":
+            if a.target!="host": raise ClientError("desktop session target host only")
+            return desktop_host(a)
+        if a.group=="desktop" and a.target=="host":
+            return desktop_host(a)
         if a.group=="desktop":
             return desktop_direct(a)
         g=Gateway()

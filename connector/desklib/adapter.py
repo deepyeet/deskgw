@@ -6,9 +6,12 @@ Security model (DESIGN-opus.md I1-I5):
   extra args, or out-of-range values raise PolicyError before exec.
 - connect uses a FIXED property template from validated TargetConfig.
   Clipboard/drive redirection hard-coded off, cert pin mandatory.
-- Host profile (default) gates input per I5: click/drag/scroll and
-  Enter/Esc/Tab/Space/arrows/PgUp/PgDn only; typing requires
-  allow_type=True; modifier/letter chords refused. VM profile broader.
+- Input level is explicit (DESIGN-RDP s7/F7): "none" = no input path at
+  all (host view lease), "limited" = legacy host profile (click/drag/scroll,
+  Enter/Esc/Tab/Space/arrows/PgUp/PgDn, typing only with allow_type=True),
+  "full" = typing + ordinary ctrl/alt/shift chords (host control lease, VM).
+  Win/meta/super chords are never allowlisted (accident guard).
+  Default when unset: vm->full, host->limited (back-compatible).
 - Secrets never in argv/logs: password in 0600 overlay file (checked
   at connect: no colon in path, not symlink, regular, 0600, euid-owned);
   typed text over stdin only.
@@ -19,7 +22,7 @@ NOTE: exact ironrdp-agent 0.2.0 CLI spelling pinned/verified in U0;
 mapping isolated in _build_argv/_connect_argv.
 """
 from __future__ import annotations
-import hashlib, os, re, stat, subprocess
+import hashlib, os, re, signal, stat, subprocess, threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,6 +40,8 @@ MAX_SCREENSHOT_BYTES = 33554432
 MAX_TYPE_CHARS = 4096
 
 class AdapterError(Exception): pass
+class AdapterTimeout(AdapterError):
+    """Op timed out: outcome unknown, caller must not retry blindly."""
 class PolicyError(AdapterError):
     """Requested operation is outside the positive allowlist."""
 
@@ -47,6 +52,7 @@ class TargetConfig:
     cert_fingerprint: str; password_file: Path
     domain: str = ""; width: int = 1600; height: int = 1000
     profile: str = "host"; allow_type: bool = False; nla: bool = True
+    input_level: str = None  # None -> vm:full, host:limited
     def __post_init__(self):
         if not _TARGET_ID_RE.match(self.target_id or ""):
             raise PolicyError(f"bad target_id: {self.target_id!r}")
@@ -75,6 +81,10 @@ class TargetConfig:
             raise PolicyError("nla must be bool")
         if not self.nla and self.profile!="vm":
             raise PolicyError("no-NLA (xrdp) only on vm profile")
+        level=self.input_level or ("full" if self.profile=="vm" else "limited")
+        if level not in ("none","limited","full"):
+            raise PolicyError("bad input_level")
+        object.__setattr__(self,"input_level",level)
         object.__setattr__(self,"password_file",p)
     def connect_properties(self):
         """Fixed template. No caller input reaches this dict."""
@@ -90,7 +100,7 @@ def _check_coord(name,value,limit):
     return value
 
 class RdpAdapter:
-    def __init__(self,binary,config,timeout_s=30.0,runner=None,binary_sha256=None,allow_fake_env=False):
+    def __init__(self,binary,config,timeout_s=30.0,runner=None,binary_sha256=None,allow_fake_env=False,runtime_dir=None):
         binary = Path(binary)
         if not binary.is_absolute():
             raise PolicyError("binary must be absolute path")
@@ -108,6 +118,12 @@ class RdpAdapter:
         self._binary=str(binary); self._cfg=config; self._timeout=timeout_s
         self._allow_fake_env=bool(allow_fake_env)
         self._runner=runner or self._default_runner
+        # Daemon state/socket containment (DESIGN-RDP s3): explicit tmpfs
+        # runtime dir becomes HOME + XDG_RUNTIME_DIR for the child.
+        if runtime_dir is not None and not Path(runtime_dir).is_absolute():
+            raise PolicyError("runtime_dir must be absolute")
+        self._runtime_dir=str(runtime_dir) if runtime_dir else None
+        self._proc=None; self._proc_lock=threading.Lock()
 
     def _build_argv(self,subcommand,*args):
         if subcommand not in ALLOWED_SUBCOMMANDS:
@@ -125,6 +141,7 @@ class RdpAdapter:
             raise PolicyError(f"{name} out of range")
 
     def _validate_shape(self,sub,args):
+        self._check_input_allowed(sub)
         w,h=self._cfg.width,self._cfg.height
         if sub in ("disconnect","status"):
             if args: raise PolicyError(f"{sub} takes no arguments")
@@ -162,7 +179,13 @@ class RdpAdapter:
             if len(args)!=1: raise PolicyError("wait-frame takes timeout_ms")
             self._int_arg(args[0],"timeout_ms",0,60000)
 
+    def _check_input_allowed(self,sub):
+        if self._cfg.input_level=="none" and sub in ("move","click","drag","scroll","type","key"):
+            raise PolicyError("input_level=none: no input path (view lease)")
     def _check_type_allowed(self):
+        self._check_input_allowed("type")
+        if self._cfg.input_level=="full":
+            return
         if self._cfg.profile=="host" and not self._cfg.allow_type:
             raise PolicyError("typing on host profile requires allow_type")
 
@@ -172,9 +195,10 @@ class RdpAdapter:
             raise PolicyError(f"key chord not allowlisted: {chord}")
         if len(set(parts))!=len(parts):
             raise PolicyError("duplicate key in chord")
-        if self._cfg.profile=="host":
+        self._check_input_allowed("key")
+        if self._cfg.input_level=="limited":
             if len(parts)!=1 or parts[0] not in HOST_ALLOWED_KEYS:
-                raise PolicyError(f"key chord not allowlisted on host: {chord}")
+                raise PolicyError(f"key chord not allowlisted at limited input: {chord}")
         elif any(p not in ALLOWED_KEYS for p in parts):
             raise PolicyError(f"key chord not allowlisted: {chord}")
         return parts
@@ -185,19 +209,60 @@ class RdpAdapter:
             args+=["--property",f"{key}:{value}"]
         return self._build_argv("connect",*args)
 
-    def _default_runner(self,argv,stdin_bytes,timeout_s):
+    def _child_env(self):
         env={"PATH":os.environ.get("PATH","/usr/bin:/bin"),"LANG":"C.UTF-8"}
+        if self._runtime_dir:
+            env["HOME"]=self._runtime_dir
+            env["XDG_RUNTIME_DIR"]=self._runtime_dir
         if self._allow_fake_env:
             for k in ("FAKE_RDP_STATE","FAKE_RDP_SCENARIO","FAKE_RDP_LOG"):
                 if k in os.environ: env[k]=os.environ[k]
-        return subprocess.run(argv,input=stdin_bytes,capture_output=True,timeout=timeout_s,env=env,shell=False)
+        return env
+    def _default_runner(self,argv,stdin_bytes,timeout_s):
+        """Popen in its own process group so STOP/expiry can terminate an
+        in-flight op (cancel_current) and teardown can kill the group.
+        Raises subprocess.TimeoutExpired like subprocess.run did."""
+        proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,env=self._child_env(),shell=False,
+            start_new_session=True)
+        with self._proc_lock: self._proc=proc
+        try:
+            out,err=proc.communicate(input=stdin_bytes,timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            self._kill_group(proc)
+            try: proc.communicate(timeout=5)
+            except Exception: pass
+            raise
+        finally:
+            with self._proc_lock:
+                if self._proc is proc: self._proc=None
+        return subprocess.CompletedProcess(argv,proc.returncode,out,err)
+    @staticmethod
+    def _kill_group(proc):
+        try: os.killpg(proc.pid,signal.SIGTERM)
+        except (ProcessLookupError,PermissionError,OSError): pass
+        try: proc.wait(timeout=2)
+        except Exception:
+            try: os.killpg(proc.pid,signal.SIGKILL)
+            except (ProcessLookupError,PermissionError,OSError): pass
+    def cancel_current(self):
+        """Terminate in-flight adapter subprocess group, if any (STOP path;
+        must not queue behind the host op lock). Returns True if killed."""
+        with self._proc_lock: proc=self._proc
+        if proc is None or proc.poll() is not None: return False
+        self._kill_group(proc)
+        return True
+    @property
+    def current_pid(self):
+        with self._proc_lock:
+            return self._proc.pid if self._proc is not None else None
 
     def _run(self,argv,stdin_bytes=b"",timeout_s=None):
         timeout=self._timeout if timeout_s is None else timeout_s
         try:
             proc=self._runner(argv,stdin_bytes,timeout)
         except subprocess.TimeoutExpired:
-            raise AdapterError(f"{argv[1]} timed out")
+            raise AdapterTimeout(f"{argv[1]} timed out")
         if proc.returncode!=0:
             raise AdapterError(f"{argv[1]} failed rc={proc.returncode}")
         return proc.stdout

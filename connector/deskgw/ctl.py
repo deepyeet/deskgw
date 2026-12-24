@@ -1,4 +1,9 @@
-"""deskgwctl local socket: arm/kill/clear/status. Unix socket, peer-uid checked.
+"""deskgwctl local socket: arm/revoke/kill/clear/status/pair. Unix socket, peer-uid checked.
+Arm: `arm lr-write --minutes 480 --reason edits`;
+     `arm host [--control] [--minutes 30] [--reason TEXT]` (view default,
+     control requires reason, max 60, no renewal/upgrade; host_rdp must be
+     enabled in gateway config or arm is refused).
+Stop host only (Lightroom unaffected): `revoke host`. `kill` stops all.
 
 Socket must live in 0700 deskgw-owned dir (/run/deskgw). Allowed uids are
 explicit config (Yiyang + deskgw itself); agent uid must not be listed.
@@ -76,10 +81,25 @@ class CtlServer:
     def dispatch(self, req):
         cmd = req.get("cmd")
         if cmd == "arm":
-            lease = self.gw.leases.arm(req.get("scope"),
-                                       req.get("minutes", 30),
-                                       req.get("reason", ""))
-            return {"ok": True, "expires": lease["expires"]}
+            scope = req.get("scope")
+            mode = req.get("mode")
+            if scope == "host" and mode == "control" \
+                    and getattr(self.gw, "host", None) is not None:
+                # Control requires pixel imaging (stale check); fail closed.
+                from desklib.imaging import pillow_available
+                if not pillow_available():
+                    raise PolicyError("control requires Pillow (stale check)")
+            lease = self.gw.leases.arm(scope, req.get("minutes", 30),
+                                       req.get("reason", ""), mode=mode)
+            return {"ok": True, "expires": lease["expires"],
+                    "lease_id": lease["lease_id"], "mode": lease.get("mode")}
+        if cmd == "revoke":
+            scope = req.get("scope")
+            if scope == "host":
+                return {"ok": True, "stopped": self.gw.stop_host(source="ctl")}
+            if scope == "lr-write":
+                return {"ok": True, "revoked": self.gw.leases.revoke(scope, "ctl")}
+            raise PolicyError(f"cannot revoke scope {scope!r}")
         if cmd == "kill":
             self.gw.kill()
             return {"ok": True}
@@ -117,6 +137,10 @@ def main(argv=None):
     a.add_argument("scope")
     a.add_argument("--minutes", type=int, default=30)
     a.add_argument("--reason", default="")
+    a.add_argument("--control", action="store_true",
+                   help="host scope only: control mode (default view)")
+    r = sub.add_parser("revoke")
+    r.add_argument("scope")
     sub.add_parser("kill")
     sub.add_parser("clear")
     sub.add_parser("status")
@@ -124,7 +148,13 @@ def main(argv=None):
     args = p.parse_args(argv)
     req = {"cmd": args.cmd}
     if args.cmd == "arm":
-        req.update(scope=args.scope, minutes=args.minutes, reason=args.reason)
+        if args.control and args.scope != "host":
+            p.error("--control only applies to host scope")
+        req.update(scope=args.scope, minutes=args.minutes, reason=args.reason,
+                   mode=("control" if args.control else
+                         "view" if args.scope == "host" else None))
+    if args.cmd == "revoke":
+        req.update(scope=args.scope)
     resp = ctl_request(args.socket, req)
     print(json.dumps(resp, indent=2))
     return 0 if resp.get("ok") else 1

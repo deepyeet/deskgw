@@ -15,7 +15,8 @@
           - deskgw_repo_commit is match('^[0-9a-f]{40}$')
           - deskgw_repo_subdir is match('^[A-Za-z0-9._/-]+/deskgw$')
           - deskgw_relay_url is match('^https?://([A-Za-z0-9.-]+\.ts\.net|100\.[0-9.]+|127\.0\.0\.1):[0-9]+$')
-        fail_msg: "Set deskgw_repo_url/repo_commit (40-char pin)/repo_subdir/relay_url."
+          - deskgw_repo_url is not match('^(git@|ssh://)') or (vault_deskgw_deploy_key | default('') | length) > 100
+        fail_msg: "Set deskgw_repo_url/repo_commit (40-char pin)/repo_subdir/relay_url and vault_deskgw_deploy_key for SSH clone."
 
     - name: Release dir is pinned commit (immutable per source)
       ansible.builtin.set_fact:
@@ -74,9 +75,20 @@
         - "{{ deskgw_install_root }}/src"
         - "{{ deskgw_install_root }}/archives"
 
-    - name: Ensure git and python3 (empty-Pi recreation)
+    - name: Install vault deploy key root-only 0600
+      ansible.builtin.copy:
+        content: "{{ vault_deskgw_deploy_key }}\n"
+        dest: "{{ deskgw_repo_key_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+      when: (vault_deskgw_deploy_key | default('') | length) > 100
+      no_log: true
+
+    - name: Ensure git, python3 and Pillow (empty-Pi recreation)
+      # Pillow: gateway region crop / stale check / live-view transcode.
       ansible.builtin.apt:
-        name: [git, python3]
+        name: [git, python3, python3-pil]
         state: present
         update_cache: true
         cache_valid_time: 3600
@@ -128,6 +140,8 @@
           - --mtime=2026-01-01
           - --exclude=deskgw/tests
           - --exclude=deskgw/__pycache__
+          - --exclude=desklib/tests
+          - --exclude=desklib/__pycache__
           - -I
           - gzip -n
           - -cf
@@ -135,6 +149,7 @@
           - -C
           - "{{ deskgw_src_dir }}/{{ deskgw_repo_subdir | dirname }}"
           - deskgw
+          - desklib
         creates: "{{ deskgw_archive_path }}"
       when: not ansible_check_mode
 
@@ -240,6 +255,76 @@
       ansible.builtin.stat:
         path: "{{ deskgw_home }}/config.json"
       register: deskgw_config_after
+
+    # Host RDP config merge (disabled by default). Carries only connection
+    # parameters + overlay PATH; no password value is read or written.
+    - name: Validate host RDP vars when enabled
+      ansible.builtin.assert:
+        that:
+          - deskgw_host_rdp_host is match('^([A-Za-z0-9.-]+\.ts\.net|100\.[0-9.]+)$')
+          - deskgw_host_rdp_username | length > 0
+          - deskgw_host_rdp_cert_sha256 is match('^[0-9a-f]{64}$')
+          - deskgw_host_rdp_binary_sha256 is match('^[0-9a-f]{64}$')
+        fail_msg: "Host RDP enabled but tailnet host/username/cert+binary pins missing."
+      when: deskgw_host_rdp_enabled | bool
+
+    - name: Stat ironrdp-agent binary when host RDP enabled
+      ansible.builtin.stat:
+        path: "{{ deskgw_host_rdp_binary }}"
+        checksum_algorithm: sha256
+      register: deskgw_host_binary
+      when: deskgw_host_rdp_enabled | bool
+    - name: Assert ironrdp-agent pin when host RDP enabled
+      ansible.builtin.assert:
+        that:
+          - deskgw_host_binary.stat.exists
+          - deskgw_host_binary.stat.checksum == deskgw_host_rdp_binary_sha256
+        fail_msg: "ironrdp-agent missing or sha256 pin mismatch; not enabling host RDP."
+      when: deskgw_host_rdp_enabled | bool
+
+    - name: Stat password overlay when host RDP enabled (never read)
+      ansible.builtin.stat:
+        path: "{{ deskgw_host_rdp_password_file }}"
+      register: deskgw_host_overlay
+      when: deskgw_host_rdp_enabled | bool
+    - name: Assert password overlay shape when host RDP enabled
+      ansible.builtin.assert:
+        that:
+          - deskgw_host_overlay.stat.exists
+          - deskgw_host_overlay.stat.isreg
+          - not deskgw_host_overlay.stat.islnk
+          - deskgw_host_overlay.stat.mode == '0600'
+          - deskgw_host_overlay.stat.pw_name == deskgw_user
+        fail_msg: "Password overlay must pre-exist as 0600 regular file owned by deskgw."
+      when: deskgw_host_rdp_enabled | bool
+
+    - name: Merge host_rdp block into config (stdin JSON, no secrets)
+      ansible.builtin.command:
+        argv:
+          - "{{ deskgw_install_root }}/current/bin/deskgw"
+          - host-config
+          - --config
+          - "{{ deskgw_home }}/config.json"
+        stdin: >-
+          {{ {'host_rdp': {'enabled': deskgw_host_rdp_enabled | bool,
+          'host': deskgw_host_rdp_host, 'port': deskgw_host_rdp_port,
+          'username': deskgw_host_rdp_username,
+          'domain': deskgw_host_rdp_domain,
+          'cert_sha256': deskgw_host_rdp_cert_sha256,
+          'binary': deskgw_host_rdp_binary,
+          'binary_sha256': deskgw_host_rdp_binary_sha256,
+          'password_file': deskgw_host_rdp_password_file,
+          'width': deskgw_host_rdp_width, 'height': deskgw_host_rdp_height,
+          'lease_max_minutes': deskgw_host_rdp_lease_max_minutes},
+          'owner_token_sha256': (deskgw_owner_token_sha256 or none)} | to_json }}
+      become: true
+      become_user: "{{ deskgw_user }}"
+      register: deskgw_host_config
+      changed_when: "'\"changed\": true' in deskgw_host_config.stdout"
+      when:
+        - deskgw_config_after.stat.exists
+        - not ansible_check_mode
+      notify: Restart deskgw
 
     - name: Enable and start deskgw (only when provisioned)
       ansible.builtin.systemd_service:

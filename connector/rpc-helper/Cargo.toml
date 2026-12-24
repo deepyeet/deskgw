@@ -1,0 +1,24 @@
+[package]
+name = "rpc-helper"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Allowlist-only stdin helper for ironrdp-agent daemon RPC (U1b skeleton)"
+
+[dependencies]
+# Pinned per DESIGN2: agent 0.2.0 uses ironrdp-rpc 0.4.0.
+# Optional until U0 verifies exact Request/Response variant shapes at 0.4.0;
+# default build is transport-agnostic policy core + mock transport.
+ironrdp-rpc = { version = "=0.4.0", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = []
+ironrdp = ["dep:ironrdp-rpc"]
+# Test harness only. Never enable in a deployed build: mock returns fake
+# success/screenshots. Default and ironrdp builds fail closed in main.
+mock = []
+
+[profile.release]
+strip = true

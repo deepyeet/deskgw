@@ -1,0 +1,556 @@
+import hashlib
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+from deskgw import Gateway, Ed25519Signer, PolicyError
+from deskgw.core import AuditLog
+from deskgw.ctl import CtlServer, ctl_request
+from deskgw.host import (HostConfig, HostError, HostService, OwnerAuth,
+                         ScreenshotCache)
+from deskgw.http_api import LrApi, RateLimiter
+
+TOKEN = "client-token"
+HASH = hashlib.sha256(TOKEN.encode()).hexdigest()
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+W, H = 320, 240
+
+
+def png(color=(64, 128, 192), size=(W, H)):
+    from PIL import Image
+    b = io.BytesIO()
+    Image.new("RGB", size, color).save(b, format="PNG")
+    return b.getvalue()
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_735_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+class FakeAdapter:
+    """In-memory adapter seam; frame colour / failures scriptable."""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.calls = []
+        self.connected = False
+        self.color = (64, 128, 192)
+        self.fail_connect = False
+        self.fail_screenshot = False
+        self.fail_input = False
+        self.cancelled = False
+
+    def connect(self):
+        self.calls.append(("connect", self.mode))
+        if self.fail_connect:
+            raise RuntimeError("connect boom")
+        self.connected = True
+
+    def disconnect(self):
+        self.calls.append(("disconnect",))
+        self.connected = False
+
+    def status(self):
+        return "ready" if self.connected else "closed"
+
+    def screenshot(self):
+        self.calls.append(("screenshot",))
+        if self.fail_screenshot or not self.connected:
+            raise RuntimeError("dropped")
+        return png(self.color)
+
+    def move(self, x, y):
+        self._input(("move", x, y))
+
+    def click(self, x, y, button="left", count=1):
+        self._input(("click", x, y, button, count))
+
+    def drag(self, x, y, x2, y2):
+        self._input(("drag", x, y, x2, y2))
+
+    def scroll(self, x, y, dx, dy):
+        self._input(("scroll", x, y, dx, dy))
+
+    def type_text(self, text):
+        self._input(("type", text))
+
+    def key(self, chord):
+        self._input(("key", chord))
+
+    def _input(self, call):
+        self.calls.append(call)
+        if self.fail_input:
+            raise RuntimeError("input boom")
+
+    def cancel_current(self):
+        self.cancelled = True
+        return True
+
+
+def make(clock=None, audit=None, **cfgkw):
+    clock = clock or Clock()
+    cfg = HostConfig(enabled=True, host="juju-pc.tail123.ts.net",
+                     username="owner", cert_sha256="a" * 64,
+                     binary="/opt/deskgw/ironrdp-agent",
+                     binary_sha256="b" * 64,
+                     password_file="/var/lib/deskgw/host-rdp-password",
+                     width=W, height=H, **cfgkw)
+    gw = Gateway(audit_path=audit, signer=Ed25519Signer(b"\x03" * 32),
+                 clock=clock, host_enabled=True,
+                 host_max_minutes=cfg.lease_max_minutes)
+    adapters = []
+
+    def factory(mode):
+        a = FakeAdapter(mode)
+        adapters.append(a)
+        return a
+
+    def advancing_sleep(seconds):
+        clock.t += seconds
+    svc = HostService(gw, cfg, adapter_factory=factory, clock=clock,
+                      sleep=advancing_sleep)
+    return gw, svc, adapters, clock
+
+
+def arm_open(gw, svc, mode="view", minutes=30):
+    gw.leases.arm("host", minutes, "reason" if mode == "control" else "",
+                  mode=mode)
+    return svc.session_open()
+
+
+class TestHostConfig(unittest.TestCase):
+    def test_disabled_default_and_overlay_path_only(self):
+        self.assertFalse(HostConfig.from_dict(None).enabled)
+        self.assertFalse(HostConfig.from_dict({}).enabled)
+        cfg = HostConfig.from_dict({"enabled": False,
+                                    "password_file": "/var/lib/deskgw/host-rdp-password"})
+        self.assertFalse(cfg.enabled)
+        with self.assertRaises(PolicyError):  # password value field refused
+            HostConfig.from_dict({"enabled": False, "password": "hunter2"})
+
+    def test_enabled_validation_fail_closed(self):
+        base = {"enabled": True, "host": "juju-pc.tail123.ts.net",
+                "username": "owner", "cert_sha256": "a" * 64,
+                "binary": "/opt/deskgw/ironrdp-agent",
+                "binary_sha256": "b" * 64,
+                "password_file": "/var/lib/deskgw/host-rdp-password"}
+        HostConfig.from_dict(base)
+        for bad in [{"host": "juju-pc"}, {"host": "192.168.1.5"},
+                    {"host": "8.8.8.8"}, {"host": "127.0.0.1"},
+                    {"cert_sha256": ""}, {"binary_sha256": ""},
+                    {"binary": "ironrdp-agent"},
+                    {"password_file": "relative"},
+                    {"lease_max_minutes": 61}, {"width": 10}]:
+            with self.assertRaises(PolicyError, msg=str(bad)):
+                HostConfig.from_dict({**base, **bad})
+        cfg = HostConfig.from_dict({**base, "host": "100.68.1.2"})
+        self.assertEqual(cfg.target_config("view").input_level, "none")
+        self.assertEqual(cfg.target_config("control").input_level, "full")
+        self.assertTrue(cfg.target_config("control").nla)
+
+
+class TestHostLease(unittest.TestCase):
+    def test_modes_reason_no_upgrade_max(self):
+        gw, svc, _, _ = make()
+        with self.assertRaises(PolicyError):  # control needs reason
+            gw.leases.arm("host", 30, "", mode="control")
+        with self.assertRaises(PolicyError):  # max 60
+            gw.leases.arm("host", 61, mode="view")
+        lease = gw.leases.arm("host", 30)  # default view
+        self.assertEqual(lease["mode"], "view")
+        with self.assertRaises(PolicyError):  # no in-place upgrade/renewal
+            gw.leases.arm("host", 30, "r", mode="control")
+        with self.assertRaises(PolicyError):  # view cannot control
+            gw.leases.require("host", mode="control")
+        gw.leases.revoke_host("test")
+        gw.leases.arm("host", 15, "edit", mode="control")
+        self.assertEqual(gw.leases.require("host", mode="control")["mode"],
+                         "control")
+
+    def test_disabled_gateway_refuses_arm_and_session(self):
+        gw = Gateway(signer=Ed25519Signer(b"\x03" * 32))
+        with self.assertRaises(PolicyError):
+            gw.leases.arm("host", 30)
+        with self.assertRaises(PolicyError):
+            gw.sessions.open("host")
+        with self.assertRaises(PolicyError):
+            gw.authorize_desktop("host", input_op=True)
+
+    def test_expiry_and_idle_teardown_via_sweep(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc)
+        self.assertEqual(gw.sessions.get("host")["state"], "READY")
+        clock.t += 601  # idle 10m, no calls in between
+        gw.leases.sweep()
+        self.assertFalse(gw.leases.active("host"))
+        self.assertEqual(gw.sessions.get("host")["state"], "CLOSED")
+        self.assertIn(("disconnect",), adapters[0].calls)
+        self.assertEqual(len(svc.cache), 0)
+        # expiry likewise
+        arm_open(gw, svc, minutes=30)
+        svc.screenshot()
+        self.assertEqual(len(svc.cache), 1)
+        clock.t += 31 * 60
+        gw.leases.sweep()
+        self.assertFalse(gw.leases.active("host"))
+        self.assertEqual(len(svc.cache), 0)
+
+    def test_timer_thread_proactive(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc, minutes=1)
+        clock.t += 61
+        gw.leases.start_timer(interval=0.05)
+        try:
+            deadline = time.time() + 3
+            while time.time() < deadline and gw.leases.active("host"):
+                time.sleep(0.02)
+        finally:
+            gw.leases.stop_timer()
+        self.assertFalse(gw.leases.active("host"))
+        self.assertIn(("disconnect",), adapters[0].calls)
+        with self.assertRaises(PolicyError):
+            gw.leases.start_timer(interval=6)
+
+    def test_revoke_host_leaves_lr_and_kill_blocks(self):
+        gw, svc, _, _ = make()
+        gw.leases.arm("lr-write", 30, "edits")
+        arm_open(gw, svc)
+        self.assertTrue(gw.stop_host(source="ctl"))
+        self.assertFalse(gw.leases.active("host"))
+        self.assertTrue(gw.leases.active("lr-write"))
+        arm_open(gw, svc)
+        gw.kill()
+        self.assertFalse(gw.leases.active("host"))
+        self.assertFalse(gw.leases.active("lr-write"))
+        with self.assertRaises(PolicyError):
+            gw.leases.arm("host", 30)
+
+    def test_reason_audited_and_schema_enforced(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "audit.jsonl")
+            gw, svc, _, _ = make(audit=path)
+            gw.leases.arm("host", 15, "fix catalog", mode="control")
+            gw.leases.arm("lr-write", 30, "edits")
+            recs = [json.loads(l) for l in open(path)]
+            arms = [r for r in recs if r["event"] == "lease_arm"]
+            self.assertEqual(arms[0]["data"]["reason"], "fix catalog")
+            self.assertEqual(arms[0]["data"]["mode"], "control")
+            self.assertEqual(arms[1]["data"]["reason"], "edits")
+            self.assertTrue(AuditLog.verify(path)[0])
+            with self.assertRaises(PolicyError):  # smuggled field refused
+                gw.audit.append("screenshot", {"shot_id": "x", "text": "secret"})
+            with self.assertRaises(PolicyError):  # unknown event refused
+                gw.audit.append("whatever", {})
+
+
+class TestScreenshotCache(unittest.TestCase):
+    def test_ram_cache_ttl_cap_random_ids(self):
+        clock = Clock()
+        cache = ScreenshotCache(ttl=600, clock=clock, max_shots=2)
+        a = cache.put(b"a" * 10, 1, None, 1, 1)
+        b = cache.put(b"b" * 10, 1, None, 1, 1)
+        c = cache.put(b"c" * 10, 1, None, 1, 1)
+        self.assertTrue(a.shot_id.startswith("s_host_"))
+        self.assertNotEqual(a.shot_id, "s_host_" + a.sha256[:32])
+        self.assertIsNone(cache.get(a.shot_id))  # evicted, cap 2
+        clock.t += 601
+        self.assertIsNone(cache.get(c.shot_id))  # TTL
+
+    def test_screenshot_region_ack_epoch(self):
+        gw, svc, _, _ = make()
+        with self.assertRaises(HostError):  # no lease
+            svc.screenshot()
+        out = arm_open(gw, svc)
+        shot = svc.screenshot()
+        self.assertEqual(shot.epoch, out["epoch"])
+        region = svc.screenshot(region=[10, 10, 40, 30])
+        from desklib.imaging import png_size
+        self.assertEqual(png_size(region.data), (40, 30))
+        self.assertEqual(svc.get_shot(region.shot_id).shot_id, region.shot_id)
+        self.assertEqual(svc.ack(region.shot_id), {"acked": 1})
+        with self.assertRaises(HostError) as cm:
+            svc.get_shot(region.shot_id)
+        self.assertEqual(cm.exception.code, "SHOT_GONE")
+        with self.assertRaises(HostError):  # bad region, never full frame
+            svc.screenshot(region=[W - 1, 0, 40, 30])
+        # close + reopen increments epoch; old shots gone
+        svc.session_close()
+        gw.leases.revoke_host("t")
+        out2 = arm_open(gw, svc)
+        self.assertEqual(out2["epoch"], out["epoch"] + 1)
+        with self.assertRaises(HostError):
+            svc.get_shot(shot.shot_id)
+
+
+class TestBatch(unittest.TestCase):
+    def _control(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc, mode="control")
+        return gw, svc, adapters, clock
+
+    def test_view_lease_cannot_batch(self):
+        gw, svc, _, _ = make()
+        arm_open(gw, svc, mode="view")
+        shot = svc.screenshot()
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": shot.shot_id,
+                       "ops": [{"op": "move", "x": 1, "y": 1}]})
+        self.assertEqual(cm.exception.code, "LEASE_REQUIRED")
+
+    def test_batch_happy_audit_redacted(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "audit.jsonl")
+            gw, svc, adapters, _ = make(audit=path)
+            arm_open(gw, svc, mode="control")
+            shot = svc.screenshot()
+            out = svc.batch({"base_shot": shot.shot_id, "ops": [
+                {"op": "click", "x": 10, "y": 10, "button": "left", "count": 1},
+                {"op": "type", "text": "SENTINEL-TYPED"},
+                {"op": "key", "chord": "ctrl+s"}]})
+            self.assertEqual((out["completed_ops"], out["error"]), (3, None))
+            self.assertTrue(out["shot_id"].startswith("s_host_"))
+            self.assertEqual(svc.get_shot(out["shot_id"]).sha256,
+                             out["shot_sha256"])
+            raw = open(path).read()
+            self.assertNotIn("SENTINEL-TYPED", raw)
+            self.assertIn('"text_len":14', raw)
+            self.assertTrue(AuditLog.verify(path)[0])
+
+    def test_batch_schema_strict(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        for ops in [[{"op": "click", "x": 1, "y": 1}],  # missing fields
+                    [{"op": "move", "x": 1, "y": 1, "z": 2}],
+                    [{"op": "move", "x": W, "y": 1}],
+                    [{"op": "key", "chord": "win+r"}],
+                    [{"op": "shell"}],
+                    [{"op": "type", "text": ""}]]:
+            with self.assertRaises(HostError, msg=str(ops)):
+                svc.batch({"base_shot": shot.shot_id, "ops": ops})
+        with self.assertRaises(HostError):  # unknown top-level field
+            svc.batch({"base_shot": shot.shot_id, "ops": [
+                {"op": "move", "x": 1, "y": 1}], "observe": True})
+
+    def test_stale_view_zero_input(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        adapters[0].color = (255, 255, 255)  # desktop changed since base
+        before = list(adapters[0].calls)
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": shot.shot_id,
+                       "ops": [{"op": "click", "x": 10, "y": 10,
+                                "button": "left", "count": 1}]})
+        self.assertEqual(cm.exception.code, "STALE_VIEW")
+        inputs = [c for c in adapters[0].calls[len(before):]
+                  if c[0] in ("click", "type", "key", "move")]
+        self.assertEqual(inputs, [])
+
+    def test_input_failure_lost_and_lease_revoked(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        adapters[0].fail_input = True
+        out = svc.batch({"base_shot": shot.shot_id,
+                         "ops": [{"op": "move", "x": 1, "y": 1}]})
+        self.assertEqual(out["error"], "OUTCOME_UNKNOWN")
+        self.assertEqual(gw.sessions.get("host")["state"], "LOST")
+        self.assertFalse(gw.leases.active("host"))
+
+    def test_screenshot_drop_lost_no_reconnect(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc)
+        adapters[0].fail_screenshot = True
+        with self.assertRaises(HostError) as cm:
+            svc.screenshot()
+        self.assertEqual(cm.exception.code, "SESSION_LOST")
+        self.assertFalse(gw.leases.active("host"))
+        self.assertEqual(len(adapters), 1)  # never auto-reconnects
+
+    def test_wait_ops(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "wait_stable", "quiet_ms": 400, "timeout_ms": 5000}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+        shot = svc.screenshot()
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "wait_change", "timeout_ms": 1000}]})
+        self.assertEqual(out["error"], "WAIT_TIMEOUT")
+
+    def test_connect_failures_revoke_after_three(self):
+        gw, svc, adapters, _ = make()
+        gw.leases.arm("host", 30, mode="view")
+        orig_factory = svc._factory
+
+        def failing(mode):
+            a = orig_factory(mode)
+            a.fail_connect = True
+            return a
+        svc._factory = failing
+        for _ in range(3):
+            with self.assertRaises(HostError):
+                svc.session_open()
+        self.assertFalse(gw.leases.active("host"))
+
+
+class TestHttpOwner(unittest.TestCase):
+    def _api(self, owner=True):
+        gw, svc, adapters, clock = make()
+        auth = OwnerAuth(hashlib.sha256(b"owner-secret").hexdigest(),
+                         clock=clock) if owner else None
+        api = LrApi(gw, HASH, lambda op, body, grant: (200, {"ok": True}),
+                    rate_limiter=RateLimiter(rate=1000, burst=1000),
+                    host=svc, owner=auth)
+        return gw, svc, adapters, api
+
+    def test_host_http_flow_and_no_http_arm(self):
+        gw, svc, _, api = self._api()
+        code, _, body, _ = api.handle("GET", "/v1/host/status", AUTH)
+        self.assertEqual((code, json.loads(body)["enabled"]), (200, True))
+        self.assertEqual(api.handle("GET", "/v1/host/status", {})[0], 401)
+        code, _, body, _ = api.handle("POST", "/v1/session/request", AUTH,
+                                      b'{"scope":"host"}')
+        self.assertEqual((code, json.loads(body)["error"]),
+                         (403, "ARM_VIA_DESKGWCTL"))
+        code, _, body, _ = api.handle("POST", "/v1/host/session", AUTH,
+                                      b'{"action":"open"}')
+        self.assertEqual((code, json.loads(body)["error"]),
+                         (403, "LEASE_REQUIRED"))
+        gw.leases.arm("host", 30, "r", mode="control")
+        code, _, body, hdr = api.handle("POST", "/v1/host/session", AUTH,
+                                        b'{"action":"open"}')
+        self.assertEqual(code, 200)
+        code, ctype, body, hdr = api.handle("POST", "/v1/host/screenshot",
+                                            AUTH, b"{}")
+        self.assertEqual((code, ctype), (200, "image/png"))
+        self.assertEqual(hdr["Cache-Control"], "no-store")
+        sid = hdr["X-Shot-Id"]
+        doc = {"base_shot": sid, "ops": [{"op": "move", "x": 5, "y": 5}]}
+        code, _, body, _ = api.handle("POST", "/v1/host/batch", AUTH,
+                                      json.dumps(doc).encode())
+        self.assertEqual(json.loads(body)["completed_ops"], 1)
+
+    def test_host_disabled_status_only(self):
+        gw = Gateway(signer=Ed25519Signer(b"\x03" * 32))
+        api = LrApi(gw, HASH, lambda op, body, grant: (200, {"ok": True}),
+                    rate_limiter=RateLimiter(rate=1000, burst=1000))
+        code, _, body, _ = api.handle("GET", "/v1/host/status", AUTH)
+        self.assertEqual(json.loads(body)["enabled"], False)
+        code, _, body, _ = api.handle("POST", "/v1/host/screenshot", AUTH, b"{}")
+        self.assertEqual((code, json.loads(body)["error"]),
+                         (403, "HOST_DISABLED"))
+        self.assertEqual(api.handle("GET", "/owner/view", AUTH)[0], 404)
+
+    def test_owner_stub_separate_auth_stop(self):
+        gw, svc, adapters, api = self._api()
+        arm_open(gw, svc, mode="control")
+        # bearer does not authenticate owner routes
+        self.assertEqual(api.handle("GET", "/owner/frame", AUTH)[0], 401)
+        self.assertEqual(api.handle("POST", "/owner/stop", AUTH)[0], 401)
+        # wrong token, then right token
+        code, _, _, _ = api.handle("POST", "/owner/login", {},
+                                   b'{"token":"wrong"}', peer="phone")
+        self.assertEqual(code, 401)
+        code, _, body, hdr = api.handle("POST", "/owner/login", {},
+                                        b'{"token":"owner-secret"}',
+                                        peer="phone")
+        self.assertEqual(code, 200)
+        csrf = json.loads(body)["csrf"]
+        cookie = hdr["Set-Cookie"].split(";")[0]
+        self.assertIn("HttpOnly", hdr["Set-Cookie"])
+        self.assertIn("SameSite=Strict", hdr["Set-Cookie"])
+        # owner cookie does not authenticate agent API
+        self.assertEqual(api.handle("GET", "/v1/host/status",
+                                    {"Cookie": cookie})[0], 401)
+        code, ctype, body, hdr = api.handle("GET", "/owner/frame",
+                                            {"Cookie": cookie}, peer="phone")
+        self.assertEqual((code, ctype), (200, "image/jpeg"))
+        self.assertTrue(body.startswith(b"\xff\xd8"))
+        # STOP needs CSRF, then halts session+lease
+        self.assertEqual(api.handle("POST", "/owner/stop",
+                                    {"Cookie": cookie}, peer="phone")[0], 403)
+        code, _, body, _ = api.handle(
+            "POST", "/owner/stop",
+            {"Cookie": cookie, "X-CSRF-Token": csrf}, peer="phone")
+        self.assertEqual(code, 200)
+        self.assertFalse(gw.leases.active("host"))
+        self.assertIn(("disconnect",), adapters[0].calls)
+
+
+class TestCtlHost(unittest.TestCase):
+    def test_ctl_arm_control_revoke_host(self):
+        gw, svc, _, _ = make()
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            sock = os.path.join(d, "ctl.sock")
+            srv = CtlServer(gw, sock, [os.getuid()]).start()
+            try:
+                r = ctl_request(sock, {"cmd": "arm", "scope": "host",
+                                       "minutes": 15, "reason": "edit",
+                                       "mode": "control"})
+                self.assertTrue(r["ok"], r)
+                self.assertEqual(r["mode"], "control")
+                r = ctl_request(sock, {"cmd": "arm", "scope": "host",
+                                       "minutes": 15, "mode": "view"})
+                self.assertIn("error", r)  # no renewal/upgrade
+                r = ctl_request(sock, {"cmd": "revoke", "scope": "host"})
+                self.assertTrue(r["ok"])
+                self.assertFalse(gw.leases.active("host"))
+            finally:
+                srv.stop()
+
+
+class TestFakeCliIntegration(unittest.TestCase):
+    """Gateway host API against fake_ironrdp_agent (real adapter, fake CLI)."""
+
+    def test_fake_agent_end_to_end(self):
+        fake = Path(__file__).resolve().parents[2] / "fakes" / "fake_ironrdp_agent.py"
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            overlay = Path(d) / "host-rdp-password"
+            overlay.write_text("overlay-placeholder-not-a-real-password")
+            os.chmod(overlay, 0o600)
+            os.environ.update(FAKE_RDP_STATE=os.path.join(d, "s.json"),
+                              FAKE_RDP_LOG=os.path.join(d, "log.jsonl"),
+                              FAKE_RDP_SCENARIO="normal")
+            try:
+                cfg = HostConfig(
+                    enabled=True, host="juju-pc.tail123.ts.net",
+                    username="owner", cert_sha256="a" * 64,
+                    binary=str(fake),
+                    binary_sha256=hashlib.sha256(fake.read_bytes()).hexdigest(),
+                    password_file=str(overlay), width=W, height=H,
+                    runtime_dir=d)
+                clock = Clock()
+                gw = Gateway(signer=Ed25519Signer(b"\x03" * 32), clock=clock,
+                             host_enabled=True)
+                svc = HostService(gw, cfg,
+                                  adapter_factory=cfg.adapter_factory(
+                                      allow_fake_env=True),
+                                  clock=clock, sleep=lambda s: None)
+                gw.leases.arm("host", 15, "edit", mode="control")
+                svc.session_open()
+                shot = svc.screenshot()
+                out = svc.batch({"base_shot": shot.shot_id, "ops": [
+                    {"op": "type", "text": "SENTINEL-TYPED"},
+                    {"op": "key", "chord": "ctrl+s"}]})
+                self.assertEqual(out["completed_ops"], 2)
+                self.assertTrue(gw.stop_host(source="ctl"))
+                log = Path(d, "log.jsonl").read_text()
+                self.assertNotIn("SENTINEL-TYPED", log)
+                self.assertNotIn("overlay-placeholder", log)
+            finally:
+                for k in list(os.environ):
+                    if k.startswith("FAKE_RDP_"):
+                        del os.environ[k]
+
+
+if __name__ == "__main__":
+    unittest.main()

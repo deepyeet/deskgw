@@ -1,15 +1,16 @@
 # deskgw U2 core
 
-Leases (vm/lr-read free; host-view/host-control/lr-write leased, 30m default,
-60m max, 10m idle, no renewal), session states + epoch, disconnect revokes
-host lease, kill switch, audit JSONL hash-chain (0600, verified on open),
+Leases (lr-write leased 480m max idle-exempt; host view/control leased
+30m default/60m max/10m idle, no renewal/upgrade, disabled by default),
+session states + epoch, disconnect revokes host lease, kill switch,
+audit JSONL hash-chain (0600, verified on open, per-event schema),
 Ed25519 lr-write grant signing per `../lrcrelay/GRANT.md` (pure-Python
 RFC 8032, stdlib only — `cryptography` not available on Muse VM; verify
 against relay in U4/U0), `deskgwctl` Unix-socket arm/kill/clear/status with
 SO_PEERCRED uid allowlist.
 
-Not here: HTTP/WhoIs/client (U4), phone passkey (U9), daemon main, credential
-storage. Socket dir must be 0700 deskgw-owned; allowed uids must exclude agent.
+Socket dir must be 0700 deskgw-owned; allowed uids must exclude agent.
+Owner passkey is NOT implemented (token-hash stub only, disabled by default).
 
 Tests: `python3 -m unittest discover -s deskgw/tests -v` from `connector/`.
 
@@ -35,3 +36,29 @@ lr-write max 480m, no renewal (re-arm). Test-catalog writes need no lease
 (auto lr-write-test grant); real catalog without lease -> LEASE_REQUIRED.
 Client has no session/arm commands. Relay URL must be tailnet-pinned
 (`http://<host>.<tailnet>.ts.net:58790` or tailnet IP), provision requires it.
+
+## Host RDP extension (DESIGN-RDP.md, disabled by default)
+`host.py`: lease-gated host session via desklib (input_level none=view /
+full=control), RAM screenshot cache (4 frames/32MiB/TTL 600s, random
+`s_host_` ids), strict batch schema + pixel stale check + intent audit
+before input, owner live view/STOP stub. Nothing runs unless config
+`host_rdp.enabled=true` with tailnet host, cert+binary sha256 pins and
+username; invalid config fails closed (lr stays up, `host_config_refused`
+audited). Config carries only the password overlay PATH
+(`/var/lib/deskgw/host-rdp-password`, 0600 deskgw-owned); the gateway never
+reads a password value. No host install is performed by this code; U0 spike
++ supervised view-only rollout (DESIGN-RDP s11-12) gate any enable.
+Routes: `GET /v1/host/status` (bearer, no lease), `POST /v1/host/session`
+open|close, `POST /v1/host/screenshot` (+region), `GET
+/v1/host/screenshot/{id}`, `POST /v1/host/ack`, `POST /v1/host/batch`
+(control lease). Owner: `GET /owner/view`, `POST /owner/login`,
+`GET /owner/frame`, `POST /owner/stop` (separate auth stub; bearer invalid
+there; disabled unless `owner_token_sha256` set).
+Arm/stop (owner, ctl socket only):
+```
+sudo -u deskgw /opt/deskgw/current/bin/deskgwctl arm host --minutes 30
+sudo -u deskgw /opt/deskgw/current/bin/deskgwctl arm host --control --minutes 15 --reason edits
+sudo -u deskgw /opt/deskgw/current/bin/deskgwctl revoke host
+```
+Lease expiry/idle enforced by a 5s timer thread that tears the session
+down proactively. Tests: `python3 -m unittest discover -s deskgw/tests -v`.

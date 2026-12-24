@@ -5,6 +5,7 @@ After=network-online.target tailscaled.service
 User={{ deskgw_user }}
 Group={{ deskgw_group }}
 ExecStart={{ deskgw_install_root }}/current/bin/deskgw
+Environment=HOME=/run/deskgw XDG_RUNTIME_DIR=/run/deskgw
 RuntimeDirectory=deskgw
 RuntimeDirectoryMode=0700
 StateDirectory=deskgw

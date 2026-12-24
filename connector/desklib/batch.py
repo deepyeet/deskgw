@@ -66,3 +66,84 @@ def run_batch(adapter,doc):
     except Exception as e:
         return {"completed_ops":done,"error":str(e)[:200],"screenshot":adapter.screenshot()}
     return {"completed_ops":done,"error":None,"screenshot":adapter.screenshot()}
+
+# --- Host batch schema (DESIGN-RDP s7/F8): exact field sets, unknown fields
+# refused, coordinates bounded by the configured desktop. Gateway-side only;
+# the looser validate_batch above remains the VM-direct schema. ---
+HOST_OP_FIELDS={
+ "move":{"op","x","y"},
+ "click":{"op","x","y","button","count"},
+ "drag":{"op","x","y","x2","y2"},
+ "scroll":{"op","x","y","dx","dy"},
+ "type":{"op","text"},
+ "key":{"op","chord"},
+ "wait_change":{"op","timeout_ms"},
+ "wait_stable":{"op","quiet_ms","timeout_ms"},
+}
+HOST_SHOT_RE=re.compile(r"^s_host_[0-9a-f]{32}$")
+_CHORD_RE=re.compile(r"^[a-z0-9]+(\+[a-z0-9]+){0,3}$")
+
+def _host_int(op,k,lo,hi):
+    v=op.get(k)
+    if isinstance(v,bool) or not isinstance(v,int) or not lo<=v<=hi:
+        raise PolicyError(f"bad {k}")
+    return v
+
+def validate_host_batch(doc,width,height):
+    """Exact host schema. Returns doc unchanged on success."""
+    if not isinstance(doc,dict) or set(doc)!={"base_shot","ops"}:
+        raise PolicyError("host batch needs exactly base_shot+ops")
+    if not HOST_SHOT_RE.match(str(doc.get("base_shot",""))):
+        raise PolicyError("bad base_shot")
+    ops=doc.get("ops")
+    if not isinstance(ops,list) or not (1<=len(ops)<=20):
+        raise PolicyError("ops 1..20")
+    for op in ops:
+        if not isinstance(op,dict) or op.get("op") not in HOST_OP_FIELDS:
+            raise PolicyError("bad op")
+        kind=op["op"]
+        if set(op)!=HOST_OP_FIELDS[kind]:
+            raise PolicyError(f"{kind} fields must be exactly {sorted(HOST_OP_FIELDS[kind])}")
+        if kind in ("move","click","drag","scroll"):
+            _host_int(op,"x",0,width-1); _host_int(op,"y",0,height-1)
+        if kind=="click":
+            if op["button"] not in ("left","right","middle"):
+                raise PolicyError("bad button")
+            _host_int(op,"count",1,2)
+        elif kind=="drag":
+            _host_int(op,"x2",0,width-1); _host_int(op,"y2",0,height-1)
+        elif kind=="scroll":
+            _host_int(op,"dx",-100,100); _host_int(op,"dy",-100,100)
+        elif kind=="type":
+            if not isinstance(op["text"],str) or not (1<=len(op["text"])<=4096) \
+                    or "\x00" in op["text"]:
+                raise PolicyError("bad type text")
+        elif kind=="key":
+            chord=op["chord"]
+            if not isinstance(chord,str) or not _CHORD_RE.match(chord):
+                raise PolicyError("bad chord")
+            parts=chord.split("+")
+            if len(set(parts))!=len(parts):
+                raise PolicyError("duplicate key in chord")
+            if any(p in ("win","meta","super","cmd","command") for p in parts):
+                raise PolicyError("win/meta chord refused")
+        elif kind=="wait_change":
+            _host_int(op,"timeout_ms",1,30000)
+        elif kind=="wait_stable":
+            _host_int(op,"quiet_ms",1,30000); _host_int(op,"timeout_ms",1,30000)
+            if op["quiet_ms"]>op["timeout_ms"]:
+                raise PolicyError("quiet_ms must be <= timeout_ms")
+    return doc
+
+def redacted_batch_summary(doc):
+    """Audit-safe summary: op types/coords/chords/type lengths only.
+    Typed text and any hash of it are never included (DESIGN-RDP s7)."""
+    out=[]
+    for op in doc["ops"]:
+        item={"op":op["op"]}
+        for k in ("x","y","x2","y2","dx","dy","button","count","chord",
+                  "timeout_ms","quiet_ms"):
+            if k in op: item[k]=op[k]
+        if op["op"]=="type": item["text_len"]=len(op["text"])
+        out.append(item)
+    return out

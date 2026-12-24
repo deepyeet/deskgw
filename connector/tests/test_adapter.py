@@ -107,30 +107,38 @@ class AllowlistTests(unittest.TestCase):
                 RdpAdapter(FAKE,cfg(password_file=link),allow_fake_env=True).connect()
             with self.assertRaises(AdapterError):
                 RdpAdapter(FAKE,cfg(password_file=td/"missing"),allow_fake_env=True).connect()
-    # Finding 6: fake env gated
+    # Finding 6: fake env gated; runtime dir containment (DESIGN-RDP s3)
     def test_fake_env_gated_by_default(self):
         os.environ["FAKE_RDP_SCENARIO"]="cert-mismatch"
         try:
             a=RdpAdapter(Path("/bin/x"),cfg())
-            env={}
-            orig=subprocess.run
-            # inspect via runner capture of _default_runner env construction
-            import rdp_adapter
-            real=rdp_adapter.subprocess.run
-            def fake_run(argv,**kw):
-                env.update(kw["env"])
-                class P: returncode=0; stdout=b""
-                return P()
-            rdp_adapter.subprocess.run=fake_run
-            try: a._default_runner(["/bin/x","status"],b"",1)
-            finally: rdp_adapter.subprocess.run=real
-            self.assertNotIn("FAKE_RDP_SCENARIO",env)
-            b=RdpAdapter(Path("/bin/x"),cfg(),allow_fake_env=True)
-            rdp_adapter.subprocess.run=fake_run
-            try: b._default_runner(["/bin/x","status"],b"",1)
-            finally: rdp_adapter.subprocess.run=real
+            self.assertNotIn("FAKE_RDP_SCENARIO",a._child_env())
+            b=RdpAdapter(Path("/bin/x"),cfg(),allow_fake_env=True,
+                         runtime_dir="/run/deskgw")
+            env=b._child_env()
             self.assertEqual(env.get("FAKE_RDP_SCENARIO"),"cert-mismatch")
+            self.assertEqual(env.get("HOME"),"/run/deskgw")
+            self.assertEqual(env.get("XDG_RUNTIME_DIR"),"/run/deskgw")
+            with self.assertRaises(PolicyError):
+                RdpAdapter(Path("/bin/x"),cfg(),runtime_dir="relative")
         finally: os.environ.pop("FAKE_RDP_SCENARIO",None)
+    # DESIGN-RDP F7: explicit input levels
+    def test_input_levels(self):
+        none=RdpAdapter(Path("/bin/x"),cfg(input_level="none",allow_type=True))
+        for fn in (lambda:none.click(1,1),lambda:none.move(1,1),
+                   lambda:none.type_text("x"),lambda:none.key("enter"),
+                   lambda:none.scroll(1,1,0,1),lambda:none.drag(1,1,2,2)):
+            with self.assertRaises(PolicyError): fn()
+        full=RdpAdapter(Path("/bin/x"),cfg(input_level="full"))
+        full._build_argv("type","--stdin")
+        full._build_argv("key","ctrl+s"); full._build_argv("key","alt+tab")
+        full._build_argv("key","backspace")
+        for chord in ("win+r","meta","super+l","ctrl+win"):
+            with self.assertRaises(PolicyError): full.key(chord)
+        with self.assertRaises(PolicyError): cfg(input_level="root")
+        # defaults unchanged: host limited, vm full
+        self.assertEqual(cfg().input_level,"limited")
+        self.assertEqual(cfg(profile="vm").input_level,"full")
 
 class FakeIntegrationTests(unittest.TestCase):
     def setUp(self):

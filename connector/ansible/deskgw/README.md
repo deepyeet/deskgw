@@ -1,4 +1,4 @@
-# deskgw Ansible role (Pi, Lightroom gateway only)
+# deskgw Ansible role (Pi, Lightroom gateway; host RDP disabled by default)
 
 Replaces `deploy/install-pi.sh` + `deploy/u10-pi-deskgw.sh` root scripts.
 Owner applies via deepyeet/ansible PR; agent does not push or run against Pi.
@@ -10,7 +10,7 @@ so an empty Pi + this repo + vault recreates the service. Owner sets in
 group_vars/monolith/vars.yml: `deskgw_enabled: true`,
 `deskgw_repo_url`, `deskgw_repo_commit` (full 40-char SHA; upgrade =
 bump it), optionally `deskgw_repo_subdir` (default `connector/deskgw`)
-and `deskgw_repo_key_file` for a private repo. Run
+private repo cloned over SSH (`git@github.com:deepyeet/deskgw.git`) with read-only deploy key from vault `vault_deskgw_deploy_key`, installed root-only 0600 at `deskgw_repo_key_file` (default `/opt/deskgw/deploy_key`). Run
 `deploy/make-vault-bearer.sh` once (vault password prompt only).
 
 ```yaml
@@ -64,3 +64,19 @@ symlink flips, handler restarts, health check (401 unauth) verifies.
 Rollback: set deskgw_repo_commit back to the previous SHA and re-run
 (source/archive/release for it are retained); config/secrets unchanged. Removal: disable service, remove unit,
 /opt/deskgw, /var/lib/deskgw, deskgw user.
+
+## Host RDP (disabled by default, DESIGN-RDP)
+Release archive ships `deskgw` + `desklib`; role installs `python3-pil`;
+unit sets HOME/XDG_RUNTIME_DIR=/run/deskgw. Host stays off unless
+`deskgw_host_rdp_enabled: true` plus tailnet host, username, cert_sha256 and
+binary_sha256 pins (role asserts them, the binary checksum, and that the
+password overlay pre-exists as a 0600 regular file owned by deskgw — it is
+never read). The role merges only connection parameters + overlay PATH into
+config.json via `deskgw host-config` (stdin JSON); no password value ever
+passes through Ansible, the repo, or config. Owner live-view/STOP stub needs
+`deskgw_owner_token_sha256` (hash only; passkey is the recommended final
+mechanism). Still owner-side before any enable: U0 spike, ironrdp-agent
+binary install (pinned, root-owned), Windows firewall Pi-only 3389, tailnet
+ACL, and extending monolith nftables muse/muse2 egress drop to host:3389.
+Rollback: `deskgw_host_rdp_enabled: false`, re-run, revoke lease, remove
+overlay + firewall rule; Lightroom untouched.

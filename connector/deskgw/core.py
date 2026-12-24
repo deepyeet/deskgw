@@ -1,7 +1,13 @@
-"""deskgw U2 core: leases, sessions, audit hash-chain, lr-write grants.
+"""deskgw core: leases, sessions, audit hash-chain, lr-write grants.
 
-No network except local ctl socket (ctl.py). No deployment side effects.
-All time via injectable clock (unix seconds float).
+Host scope (DESIGN-RDP.md): one `host` lease, mode view|control chosen at
+arm time, disabled unless the gateway is constructed with host_enabled=True
+(config host_rdp.enabled; default false = previous behaviour). Escalation is
+revoke + re-arm, never in place. Expiry/idle are enforced proactively by a
+timer thread (start_timer) whose sweep invokes lease-end callbacks so a live
+host session is torn down even if the agent stops calling.
+
+No network except local ctl socket (ctl.py). All time via injectable clock.
 """
 import base64
 import hashlib
@@ -13,16 +19,48 @@ import time
 
 from .ed25519 import Ed25519Signer
 
-SCOPES = ("lr-read", "lr-write", "lr-write-test", "host")  # vm deleted (direct desklib), host merged+disabled (deferred)
-LEASE_SCOPES = frozenset({"lr-write"})
-DISABLED_SCOPES = frozenset({"host"})
+SCOPES = ("lr-read", "lr-write", "lr-write-test", "host")
+LEASE_SCOPES = frozenset({"lr-write", "host"})
+HOST_MODES = ("view", "control")
 DEFAULT_MINUTES = 30
 MAX_MINUTES = 60
-MAX_MINUTES_BY_SCOPE = {"host-view": 60, "host-control": 60, "lr-write": 480}  # real-catalog lease up to 8h (v3)
+MAX_MINUTES_BY_SCOPE = {"host": 60, "lr-write": 480}  # lr real lease up to 8h (v3)
 IDLE_SECONDS = 600
+IDLE_EXEMPT = frozenset({"lr-write"})  # host is NOT idle-exempt (DESIGN-RDP s2)
 LR_WRITE_OPS = frozenset({"develop-apply", "restore", "export"})
 LR_TEST_OPS = LR_WRITE_OPS | {"start-test"}
 LR_READ_OPS = frozenset({"status", "search", "preview", "develop-plan"})
+
+# Per-event audit data allowlist (DESIGN-RDP s9/F9): a caller cannot smuggle
+# typed text, image bytes, paths, or secrets into the chain. Unknown event
+# or unknown field raises PolicyError before anything is written.
+AUDIT_SCHEMA = {
+    "lease_arm": {"scope", "mode", "minutes", "reason", "lease_id"},
+    "lease_expire": {"scope", "mode", "lease_id"},
+    "lease_idle_revoke": {"scope", "mode", "lease_id"},
+    "lease_revoke": {"scope", "mode", "lease_id", "why"},
+    "lease_denied": {"scope", "scopes", "mode"},
+    "kill": {"revoked"},
+    "kill_clear": set(),
+    "stop": {"scope", "source", "lease_id"},
+    "session_open": {"target", "epoch", "mode", "lease_id"},
+    "session_ready": {"target", "epoch"},
+    "session_close": {"target", "epoch", "why"},
+    "session_lost": {"target", "epoch", "why"},
+    "daemon_kill": {"target", "epoch"},
+    "screenshot": {"shot_id", "sha256", "bytes", "region", "epoch", "lease_id"},
+    "batch_intent": {"ops", "base_shot", "base_sha256", "epoch", "lease_id"},
+    "batch_outcome": {"completed_ops", "error", "shot_id", "shot_sha256",
+                      "epoch", "lease_id", "duration_ms"},
+    "view_start": {"lease_id", "epoch"},
+    "view_stop": {"lease_id", "epoch", "frames", "duration_ms"},
+    "credential_provisioned": {"version"},
+    "credential_rotated": {"version"},
+    "host_config_refused": {"reason"},
+    "auth_failure": {"count", "surface"},
+    "grant_issue": {"op", "scope", "nonce"},
+    "lr_op": {"op", "status", "body_sha256", "grant"},
+}
 
 
 class PolicyError(Exception):
@@ -52,10 +90,20 @@ class AuditLog:
     def head(self):
         return self._prev
 
+    @property
+    def seq(self):
+        return self._seq
+
     def append(self, event, data=None):
+        data = data or {}
+        allowed = AUDIT_SCHEMA.get(event)
+        if allowed is None:
+            raise PolicyError(f"audit event {event!r} not in schema")
+        if not isinstance(data, dict) or set(data) - allowed:
+            raise PolicyError(f"audit data for {event!r} outside schema")
         with self._lock:
             rec = {"seq": self._seq + 1, "ts": int(self.clock()),
-                   "event": event, "data": data or {}, "prev": self._prev}
+                   "event": event, "data": data, "prev": self._prev}
             rec["hash"] = hashlib.sha256(_canon(rec)).hexdigest()
             if self.path:
                 fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -88,85 +136,217 @@ class AuditLog:
 
 
 class LeaseManager:
-    def __init__(self, audit, clock=time.time):
-        self.audit, self.clock = audit, clock
-        self._lock = threading.RLock()
-        self._leases = {}  # scope -> {expires,last_used,reason,armed_at}
-        self.killed = False
+    """Leases: lr-write (idle-exempt) and host view/control (idle 10m).
 
-    def arm(self, scope, minutes=DEFAULT_MINUTES, reason=""):
-        if scope in DISABLED_SCOPES:
-            raise PolicyError(f"scope {scope!r} disabled (host RDP deferred)")
+    on_lease_end(scope, why, lease_dict) callbacks fire outside the lease
+    lock whenever a lease ends for any reason (expire/idle/revoke/kill), so
+    the host service can tear the session down. Callbacks must not raise;
+    exceptions are swallowed after audit (teardown is best-effort here, the
+    host service also re-checks the lease on every operation).
+    """
+
+    def __init__(self, audit, clock=time.time, host_enabled=False,
+                 host_max_minutes=60):
+        self.audit, self.clock = audit, clock
+        self.host_enabled = bool(host_enabled)
+        if not isinstance(host_max_minutes, int) or isinstance(host_max_minutes, bool) \
+                or not 1 <= host_max_minutes <= 60:
+            raise PolicyError("host_max_minutes must be 1..60")
+        self.host_max_minutes = host_max_minutes
+        self._lock = threading.RLock()
+        self._leases = {}  # scope -> {expires,last_used,reason,armed_at,mode,lease_id}
+        self.killed = False
+        self._end_callbacks = []
+        self._timer = None
+        self._timer_stop = threading.Event()
+
+    def on_lease_end(self, fn):
+        self._end_callbacks.append(fn)
+        return fn
+
+    def _fire_end(self, ended):
+        for scope, why, lease in ended:
+            for fn in list(self._end_callbacks):
+                try:
+                    fn(scope, why, dict(lease))
+                except Exception:
+                    pass
+
+    def arm(self, scope, minutes=DEFAULT_MINUTES, reason="", mode=None):
+        if scope == "host" and not self.host_enabled:
+            raise PolicyError("scope 'host' disabled (host_rdp.enabled is false)")
         if scope not in LEASE_SCOPES:
             raise PolicyError(f"scope {scope!r} does not take a lease")
-        max_minutes = MAX_MINUTES_BY_SCOPE.get(scope, MAX_MINUTES)
+        if scope == "host":
+            mode = mode or "view"
+            if mode not in HOST_MODES:
+                raise PolicyError(f"host mode must be one of {HOST_MODES}")
+            max_minutes = self.host_max_minutes
+        else:
+            if mode is not None:
+                raise PolicyError("mode only applies to host scope")
+            max_minutes = MAX_MINUTES_BY_SCOPE.get(scope, MAX_MINUTES)
         if not isinstance(minutes, int) or isinstance(minutes, bool) \
                 or not (1 <= minutes <= max_minutes):
             raise PolicyError(f"minutes must be 1..{max_minutes}")
+        reason = str(reason or "")
+        if len(reason) > 200:
+            raise PolicyError("reason max 200 chars")
+        if scope == "host" and mode == "control" and not reason.strip():
+            raise PolicyError("control lease requires a reason")
+        ended = []
         with self._lock:
             if self.killed:
                 raise PolicyError("kill switch active")
-            self._sweep_locked()
+            ended = self._sweep_locked()
             if scope in self._leases:
-                raise PolicyError("lease already active; no renewal")
+                raise PolicyError("lease already active; no renewal or mode upgrade")
             now = self.clock()
-            self._leases[scope] = {"armed_at": now, "expires": now + minutes * 60,
-                                   "last_used": now, "reason": str(reason)[:200]}
-            self.audit.append("lease_arm", {"scope": scope, "minutes": minutes})
-            return dict(self._leases[scope])
+            lease = {"armed_at": now, "expires": now + minutes * 60,
+                     "last_used": now, "reason": reason,
+                     "mode": mode, "lease_id": secrets.token_hex(8)}
+            self._leases[scope] = lease
+            self.audit.append("lease_arm", {
+                "scope": scope, "mode": mode, "minutes": minutes,
+                "reason": reason, "lease_id": lease["lease_id"]})
+            result = dict(lease)
+        self._fire_end(ended)
+        return result
 
     def _sweep_locked(self):
         now = self.clock()
+        ended = []
         for scope in list(self._leases):
             l = self._leases[scope]
             if now >= l["expires"]:
                 del self._leases[scope]
-                self.audit.append("lease_expire", {"scope": scope})
-            elif scope != "lr-write" and now - l["last_used"] >= IDLE_SECONDS:
+                self.audit.append("lease_expire", {
+                    "scope": scope, "mode": l.get("mode"),
+                    "lease_id": l.get("lease_id")})
+                ended.append((scope, "expire", l))
+            elif scope not in IDLE_EXEMPT and now - l["last_used"] >= IDLE_SECONDS:
                 del self._leases[scope]
-                self.audit.append("lease_idle_revoke", {"scope": scope})
+                self.audit.append("lease_idle_revoke", {
+                    "scope": scope, "mode": l.get("mode"),
+                    "lease_id": l.get("lease_id")})
+                ended.append((scope, "idle", l))
+        return ended
+
+    def sweep(self):
+        """Proactive expiry/idle enforcement; timer thread calls this."""
+        with self._lock:
+            ended = self._sweep_locked()
+        self._fire_end(ended)
+        return [s for s, _, _ in ended]
+
+    def start_timer(self, interval=5.0):
+        if interval > 5.0:
+            raise PolicyError("lease timer interval must be <= 5s")
+        if self._timer is not None:
+            return self._timer
+        self._timer_stop.clear()
+
+        def run():
+            while not self._timer_stop.wait(interval):
+                try:
+                    self.sweep()
+                except Exception:
+                    pass
+
+        self._timer = threading.Thread(target=run, daemon=True,
+                                       name="deskgw-lease-timer")
+        self._timer.start()
+        return self._timer
+
+    def stop_timer(self):
+        self._timer_stop.set()
+        t, self._timer = self._timer, None
+        if t is not None:
+            t.join(timeout=2)
 
     def active(self, scope):
         with self._lock:
-            self._sweep_locked()
-            return scope in self._leases
+            ended = self._sweep_locked()
+            ok = scope in self._leases
+        self._fire_end(ended)
+        return ok
 
-    def require(self, scope):
-        """Authorize + touch idle timer. Raises PolicyError if not leased."""
-        if scope not in LEASE_SCOPES:
-            return
+    def get(self, scope):
         with self._lock:
-            self._sweep_locked()
-            if scope not in self._leases:
-                self.audit.append("lease_denied", {"scope": scope})
-                raise PolicyError(f"no active {scope} lease")
-            self._leases[scope]["last_used"] = self.clock()
+            ended = self._sweep_locked()
+            lease = self._leases.get(scope)
+            result = dict(lease) if lease else None
+        self._fire_end(ended)
+        return result
+
+    def require(self, scope, mode=None):
+        """Authorize + touch idle timer. Raises PolicyError if not leased.
+        mode='control' requires a control host lease; mode='view' accepts
+        either host mode. Returns the lease dict."""
+        if scope not in LEASE_SCOPES:
+            return None
+        ended = []
+        try:
+            with self._lock:
+                ended = self._sweep_locked()
+                lease = self._leases.get(scope)
+                if lease is None or self.killed:
+                    self.audit.append("lease_denied", {"scope": scope, "mode": mode})
+                    raise PolicyError(f"no active {scope} lease")
+                if mode == "control" and lease.get("mode") != "control":
+                    self.audit.append("lease_denied", {"scope": scope, "mode": mode})
+                    raise PolicyError("host lease is view-only; control required")
+                if mode not in (None, "view", "control"):
+                    raise PolicyError(f"bad mode {mode!r}")
+                lease["last_used"] = self.clock()
+                return dict(lease)
+        finally:
+            self._fire_end(ended)
+
+    def touch(self, scope):
+        with self._lock:
+            lease = self._leases.get(scope)
+            if lease is not None:
+                lease["last_used"] = self.clock()
 
     def require_any(self, scopes):
         """Authorize if any scope leased."""
-        with self._lock:
-            self._sweep_locked()
-            for scope in scopes:
-                if scope in self._leases:
-                    self._leases[scope]["last_used"] = self.clock()
-                    return scope
-            self.audit.append("lease_denied", {"scopes": list(scopes)})
-            raise PolicyError(f"no active lease for any of {list(scopes)}")
+        ended = []
+        try:
+            with self._lock:
+                ended = self._sweep_locked()
+                for scope in scopes:
+                    if scope in self._leases:
+                        self._leases[scope]["last_used"] = self.clock()
+                        return scope
+                self.audit.append("lease_denied", {"scopes": list(scopes)})
+                raise PolicyError(f"no active lease for any of {list(scopes)}")
+        finally:
+            self._fire_end(ended)
 
     def revoke(self, scope, why="revoke"):
+        ended = []
         with self._lock:
-            if self._leases.pop(scope, None) is not None:
-                self.audit.append("lease_revoke", {"scope": scope, "why": why})
+            lease = self._leases.pop(scope, None)
+            if lease is not None:
+                self.audit.append("lease_revoke", {
+                    "scope": scope, "mode": lease.get("mode"),
+                    "lease_id": lease.get("lease_id"), "why": str(why)[:64]})
+                ended.append((scope, why, lease))
+        self._fire_end(ended)
+        return bool(ended)
 
     def revoke_host(self, why="disconnect"):
-        self.revoke("host", why)
+        return self.revoke("host", why)
 
     def kill(self):
         with self._lock:
             self.killed = True
+            ended = [(s, "kill", l) for s, l in self._leases.items()]
             scopes = list(self._leases)
             self._leases.clear()
             self.audit.append("kill", {"revoked": scopes})
+        self._fire_end(ended)
 
     def clear_kill(self):
         with self._lock:
@@ -175,38 +355,50 @@ class LeaseManager:
 
     def status(self):
         with self._lock:
-            self._sweep_locked()
+            ended = self._sweep_locked()
             now = self.clock()
-            return {"killed": self.killed,
-                    "leases": {s: {"expires_in": int(l["expires"] - now),
-                                   "idle_in": int(IDLE_SECONDS - (now - l["last_used"]))}
-                               for s, l in self._leases.items()}}
+            result = {"killed": self.killed,
+                      "leases": {s: {"expires_in": int(l["expires"] - now),
+                                     "idle_in": None if s in IDLE_EXEMPT else
+                                     int(IDLE_SECONDS - (now - l["last_used"])),
+                                     "mode": l.get("mode"),
+                                     "lease_id": l.get("lease_id")}
+                                 for s, l in self._leases.items()}}
+        self._fire_end(ended)
+        return result
 
 
 class SessionManager:
-    """Per-target desktop session: CLOSED->CONNECTING->READY->LOST->CLOSED."""
+    """Host desktop session: CLOSED->CONNECTING->READY->LOST->CLOSED.
+    Epoch increments on every open so stale coordinates/shots are refused.
+    open() is refused unless host is enabled in config."""
 
     STATES = ("CLOSED", "CONNECTING", "READY", "LOST")
 
-    def __init__(self, audit, leases, clock=time.time):
+    def __init__(self, audit, leases, clock=time.time, host_enabled=False):
         self.audit, self.leases, self.clock = audit, leases, clock
+        self.host_enabled = bool(host_enabled)
         self._lock = threading.RLock()
         self._s = {}  # target -> {state, epoch}
 
     def _get(self, target):
         return self._s.setdefault(target, {"state": "CLOSED", "epoch": 0})
 
-    def open(self, target):
+    def open(self, target, mode=None, lease_id=None):
         if target != "host":
             raise PolicyError(f"unknown target {target!r} (vm is direct desklib, not deskgw)")
-        raise PolicyError("host desktop disabled (deferred)")
+        if not self.host_enabled:
+            raise PolicyError("host desktop disabled (host_rdp.enabled is false)")
         with self._lock:
             s = self._get(target)
             if s["state"] not in ("CLOSED", "LOST"):
                 raise PolicyError(f"session {target} is {s['state']}")
             s["state"] = "CONNECTING"
             s["epoch"] += 1
-            self.audit.append("session_open", {"target": target, "epoch": s["epoch"]})
+            self.audit.append("session_open", {"target": target,
+                                               "epoch": s["epoch"],
+                                               "mode": mode,
+                                               "lease_id": lease_id})
             return dict(s)
 
     def ready(self, target):
@@ -215,28 +407,38 @@ class SessionManager:
             if s["state"] != "CONNECTING":
                 raise PolicyError("ready only from CONNECTING")
             s["state"] = "READY"
+            self.audit.append("session_ready", {"target": target,
+                                                "epoch": s["epoch"]})
             return dict(s)
 
     def close(self, target, why="close"):
         with self._lock:
             s = self._get(target)
             s["state"] = "CLOSED"
-            self.audit.append("session_close", {"target": target, "why": why})
+            self.audit.append("session_close", {"target": target,
+                                                "epoch": s["epoch"],
+                                                "why": str(why)[:64]})
             return dict(s)
 
-    def lost(self, target):
+    def lost(self, target, why="lost"):
         """Unexpected disconnect: host lease ends, never auto-reconnect."""
         with self._lock:
             s = self._get(target)
             s["state"] = "LOST"
-            self.audit.append("session_lost", {"target": target})
-            if target == "host":
-                self.leases.revoke_host("disconnect")
-            return dict(s)
+            epoch = s["epoch"]
+            self.audit.append("session_lost", {"target": target, "epoch": epoch,
+                                               "why": str(why)[:64]})
+        if target == "host":
+            self.leases.revoke_host("session_lost")
+        return {"state": "LOST", "epoch": epoch}
 
     def status(self):
         with self._lock:
             return {t: dict(s) for t, s in self._s.items()}
+
+    def get(self, target="host"):
+        with self._lock:
+            return dict(self._get(target))
 
 
 class GrantIssuer:
@@ -251,7 +453,6 @@ class GrantIssuer:
 
     def issue(self, op, body: bytes, scope="lr-write") -> str:
         if scope == "lr-write-test":
-            # Auto-issued, no lease/human: relay binds it to test catalog only.
             if op not in LR_TEST_OPS:
                 raise PolicyError(f"op {op!r} is not an lr-write-test op")
             if self.leases.killed:
@@ -274,24 +475,31 @@ class GrantIssuer:
 
 
 class Gateway:
-    """Facade U4 HTTP layer will call. Authorization decisions only here."""
+    """Facade HTTP/ctl layers call. Authorization decisions only here.
+    host_service (deskgw.host.HostService) is attached by __main__/tests when
+    host_rdp is configured; None = host routes refuse (default)."""
 
-    def __init__(self, audit_path=None, signer=None, clock=time.time):
+    def __init__(self, audit_path=None, signer=None, clock=time.time,
+                 host_enabled=False, host_max_minutes=60):
         self.audit = AuditLog(audit_path, clock)
-        self.leases = LeaseManager(self.audit, clock)
-        self.sessions = SessionManager(self.audit, self.leases, clock)
+        self.leases = LeaseManager(self.audit, clock,
+                                   host_enabled=host_enabled,
+                                   host_max_minutes=host_max_minutes)
+        self.sessions = SessionManager(self.audit, self.leases, clock,
+                                       host_enabled=host_enabled)
         self.grants = GrantIssuer(signer, self.leases, self.audit, clock) if signer else None
+        self.host_enabled = bool(host_enabled)
+        self.host = None  # HostService, attached externally
+        self.clock = clock
 
     def authorize_desktop(self, target, input_op=False):
-        raise PolicyError("desktop via deskgw disabled: vm direct desklib, host deferred")
+        if target != "host" or not self.host_enabled:
+            raise PolicyError("desktop via deskgw disabled: vm direct desklib, "
+                              "host requires host_rdp.enabled")
+        return self.leases.require("host",
+                                   mode="control" if input_op else "view")
 
     def authorize_lr(self, op, body=b"", catalog_kind="real"):
-        """Returns grant header for writes, None for reads.
-
-        catalog_kind="test": auto lr-write-test grant, no lease (relay
-        refuses it on real catalog). "real": leased lr-write grant.
-        start-test is test-only by construction.
-        """
         if op in LR_READ_OPS:
             return None
         if op == "start-test":
@@ -305,11 +513,30 @@ class Gateway:
             return self.grants.issue(op, body, scope=scope)
         raise PolicyError(f"op {op!r} not implemented")
 
+    def stop_host(self, source="ctl"):
+        """Owner STOP: revoke host lease + tear session down. Works from any
+        session state; Lightroom unaffected. Returns True if a lease or
+        session was active."""
+        lease = self.leases.get("host")
+        if self.host is not None:
+            return self.host.stop(source=source)
+        revoked = self.leases.revoke_host(f"stop:{source}")
+        if lease is not None:
+            self.audit.append("stop", {"scope": "host", "source": source,
+                                       "lease_id": lease.get("lease_id")})
+        self.sessions.close("host", "stop")
+        return revoked
+
     def kill(self):
+        # Host teardown first (cancel in-flight input), then lease kill.
+        if self.host is not None:
+            self.host.stop(source="kill", revoke=False)
         self.leases.kill()
         for t in list(self.sessions.status()):
-            self.sessions.close(t, "kill")
+            if self.sessions.get(t)["state"] != "CLOSED":
+                self.sessions.close(t, "kill")
 
     def status(self):
         return {"leases": self.leases.status(), "sessions": self.sessions.status(),
-                "audit_head": self.audit.head}
+                "audit_head": self.audit.head, "audit_seq": self.audit.seq,
+                "host_enabled": self.host_enabled}
