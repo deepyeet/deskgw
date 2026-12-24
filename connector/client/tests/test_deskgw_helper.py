@@ -1087,8 +1087,6 @@ class InstallTest(unittest.TestCase):
         self.assertEqual((dest / "VERSION").read_text(), "old\n")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class D4TargetTest(unittest.TestCase):
@@ -1169,6 +1167,21 @@ class D4TargetTest(unittest.TestCase):
         self.assertTrue(remote.endswith("http://desktop/v1/host/batch"))
         self.assertEqual(json.loads(seen["input"]), {"ops": []})
 
+    def test_ssh_fractional_batch_timeout(self):
+        # REVIEW467 B1: batch timeout is 60 + settle (60.8 default);
+        # ssh transport must ceil, not reject as BAD_TIMEOUT.
+        seen = {}
+        class Proc:
+            returncode = 0
+            stdout = b"HTTP/1.1 200 OK\r\n\r\n{}"
+        def runner(argv, input=None, capture_output=None, timeout=None):
+            seen["argv"] = argv
+            return Proc()
+        status, _h, _r, _dt = self.ssh(runner)(
+            "POST", "/v1/host/batch", {"ops": []}, timeout=60.8)
+        self.assertEqual(status, 200)
+        self.assertIn("--max-time 61", seen["argv"][-1])
+
     def test_ssh_validation_before_spawn(self):
         def runner(*a, **k):
             raise AssertionError("must not spawn")
@@ -1232,7 +1245,10 @@ class D4TargetTest(unittest.TestCase):
         for status, raw in [(502, b"<html>bad gateway</html>"),
                             (504, b"<html>timeout</html>"),
                             (500, b'{"error":"INTERNAL"}'),
-                            (200, b"<html>proxy page</html>")]:
+                            (200, b"<html>proxy page</html>"),
+                            (502, b""), (504, b""),
+                            (502, b'{"error":"bad_gateway"}'),
+                            (200, b"")]:  # M1 empty/foreign
             self.setUp()
             helper = self.batch_with_response(status, raw)
             with self.assertRaises(HelperError) as cm:
@@ -1269,3 +1285,7 @@ class D4TargetTest(unittest.TestCase):
             helper.click(10, 10)
         self.assertEqual(cm.exception.error, "DESKTOP_UNAVAILABLE")
         self.assertEqual(helper.state.load()["shot_id"], base)
+
+
+if __name__ == "__main__":
+    unittest.main()

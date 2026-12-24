@@ -23,10 +23,13 @@ class X11LiveTest(unittest.TestCase):
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cls.env = dict(env, DISPLAY=cls.DISPLAY)
         for _ in range(100):
-            if subprocess.run(["xset", "q"], env=cls.env,
-                              capture_output=True).returncode == 0:
+            try:
+                from Xlib import display as xdisplay
+                d = xdisplay.Display(cls.DISPLAY)
+                d.close()
                 break
-            time.sleep(0.1)
+            except Exception:
+                time.sleep(0.1)
         else:
             raise RuntimeError("Xvfb did not come up")
 
@@ -80,8 +83,26 @@ class X11LiveTest(unittest.TestCase):
             seen[n] = png
 
     def test_killed_x_fails_fast(self):
-        a = self.adapter()
-        self.xvfb.kill(); self.xvfb.wait(timeout=5)
+        # Own Xvfb on :98 (M4): killing the class server broke
+        # tests that sort after this one.
+        auth = os.path.join(self.tmp, "Xauthority98")
+        subprocess.run(["xauth", "-q", "-f", auth, "add", ":98", ".",
+                        "0123456789abcdef" * 2], check=True)
+        env = dict(os.environ, XAUTHORITY=auth)
+        xvfb = subprocess.Popen(
+            ["Xvfb", ":98", "-screen", "0", "1600x1000x24",
+             "-nolisten", "tcp", "-auth", auth],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: xvfb.poll() is None and xvfb.kill())
+        os.environ["XAUTHORITY"] = auth
+        from desklib.x11 import X11Adapter, X11Config
+        a = X11Adapter(X11Config(":98", 1600, 1000), type_delay_s=0.05)
+        for _ in range(100):
+            try:
+                a.connect(); break
+            except Exception:
+                time.sleep(0.1)
+        xvfb.kill(); xvfb.wait(timeout=5)
         t0 = time.monotonic()
         with self.assertRaises(Exception):
             a.screenshot()

@@ -276,18 +276,19 @@ class X11Backend:
     def unicode_text(self, text, timeout_s=None):
         from Xlib import X, XK
         with self.lock:
-            spares = self._spares()
-            if not spares:
-                raise RpcError("Unavailable", "no spare keycodes")
-            shift = self.d.keysym_to_keycode(XK.XK_Shift_L)
-
-            def lookup(ks):
-                return next(((kc, i)
-                             for kc, i in self.d.keysym_to_keycodes(ks)
-                             if i in (0, 1) and kc not in spares), None)
-
             sent = False
             try:
+                spares = self._spares()
+                if not spares:
+                    raise RpcError("Unavailable", "no spare keycodes")
+                shift = self.d.keysym_to_keycode(XK.XK_Shift_L)
+
+                def lookup(ks):
+                    return next(((kc, i)
+                                 for kc, i in
+                                 self.d.keysym_to_keycodes(ks)
+                                 if i in (0, 1) and kc not in spares),
+                                None)
                 for need, plan in plan_groups(text, spares, lookup):
                     slot = dict(zip(need, spares))
                     for ks, kc in slot.items():
@@ -305,7 +306,7 @@ class X11Backend:
                     self._send(events)
                     if need:
                         time.sleep(self.type_delay_s)
-            except RpcTransportError:
+            except (RpcTransportError, RpcError):
                 raise
             except Exception as e:
                 raise RpcTransportError(f"typing failed: {e}",

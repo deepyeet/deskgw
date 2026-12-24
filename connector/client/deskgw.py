@@ -265,7 +265,7 @@ class SshTransport:
     JSON body travels on stdin. curl exit 7 (socket missing/
     refused) is DESKTOP_UNAVAILABLE -- nothing was sent. Every
     other failure is TransportError (outcome unknown)."""
-    _PATH_RE = re.compile(r"^/v1/[A-Za-z0-9/_-]+$")
+    _PATH_RE = re.compile(r"/v1/[A-Za-z0-9/_-]+")
     _REPEATABLE_PATHS = ("/v1/host/ack",)
 
     def __init__(self, dest="muse-vm", state_dir=None, runner=None):
@@ -279,7 +279,7 @@ class SshTransport:
     def _argv(self, method, path, headers, timeout):
         if method not in ("GET", "POST"):
             raise HelperError("BAD_METHOD", detail=method)
-        if not self._PATH_RE.match(path):
+        if not self._PATH_RE.fullmatch(path):
             raise HelperError("BAD_PATH", detail=path)
         accept = ""
         for k, v in (headers or {}).items():
@@ -287,9 +287,13 @@ class SshTransport:
                 accept = " -H Accept:image/jpeg"
             else:
                 raise HelperError("BAD_HEADER", detail=k)
-        n = int(timeout)
-        if n != timeout or not 1 <= n <= 3600:
+        # Batch timeouts are fractional (60 + settle); ceil to whole
+        # seconds for curl --max-time (REVIEW467 B1).
+        n = math.ceil(timeout)
+        if not 1 <= n <= 3600:
             raise HelperError("BAD_TIMEOUT", detail=str(timeout))
+        if self.state_dir:
+            os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
         remote = (
             "exec curl -q -sS -i --http1.1 --max-time %d "
             "--unix-socket /run/user/$(id -u)/deskgw/desktop.sock "
@@ -473,6 +477,13 @@ class StateStore:
 def _mkstemp(directory, prefix, suffix):
     import tempfile
     return tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=directory)
+
+
+_KNOWN_ERRORS = frozenset({
+    "BUSY", "STALE_VIEW", "SESSION_LOST", "SESSION_NOT_READY",
+    "NO_LEASE", "LEASE_EXPIRED", "BAD_REQUEST", "BAD_OP",
+    "EXPECT_FAILED", "DESKTOP_UNAVAILABLE", "DISPLAY_UNAVAILABLE",
+    "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMITED"})
 
 
 def _err_doc(raw):
@@ -1254,11 +1265,15 @@ class Helper:
                     detail="auth refused before forwarding; "
                            "nothing sent")
             if status in (200, 408) or status >= 500:
-                if doc.get("error") == "NON_JSON" or (
-                        status == 500
-                        and doc.get("error") == "INTERNAL"):
-                    # Proxy 502 HTML / bare 500: the click may have
-                    # landed. Same handling as a dropped connection.
+                # M1: lost unless positively a gateway document.
+                # Empty-body 502 (Go ReverseProxy default), foreign
+                # JSON, HTML: the click may have landed.
+                positive = (
+                    isinstance(doc.get("error"), str)
+                    and ("reason" in doc or doc["error"] in _KNOWN_ERRORS)
+                    or any(k in doc for k in
+                           ("ops", "results", "shot_id", "batch_id")))
+                if not positive or doc.get("error") == "INTERNAL":
                     self._lost_batch(batch_id, wait_s, t0,
                                      http=status)
         if raw.startswith(JPEG_MAGIC) or raw.startswith(PNG_MAGIC):
