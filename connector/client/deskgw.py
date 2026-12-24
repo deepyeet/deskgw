@@ -88,6 +88,10 @@ class Target:
     name: str; base: str; host: str; provider: str; prefix: str
     vias: tuple; default_via: str; ssh_dest: str
     black_guard: bool; has_lr: bool
+    # owned: agent's own desktop, permanent lease, no owner console
+    # to protect -- auto-open may repeat after idle close (observed
+    # live: 10-min idle close left vm target at NEEDS_OPEN).
+    owned: bool = False
 
 
 TARGETS = {
@@ -96,7 +100,7 @@ TARGETS = {
     "vm": Target("vm", "https://vm-muse.tail1d4696.ts.net",
                  "vm-muse.tail1d4696.ts.net", "custom.vm_muse",
                  "/desktop", ("ssh", "https"), "ssh", "muse-vm",
-                 False, False),
+                 False, False, owned=True),
 }
 
 
@@ -943,7 +947,8 @@ class Helper:
         if status == 200 and isinstance(doc.get("lease"), dict):
             lease_id = doc["lease"].get("lease_id")
         state = self.state.load()
-        if lease_id and state.get("opened_lease") == lease_id:
+        if lease_id and state.get("opened_lease") == lease_id \
+                and not self.target.owned:
             raise HelperError(
                 "NEEDS_OPEN",
                 detail="session was already opened once for this lease "

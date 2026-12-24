@@ -1112,6 +1112,15 @@ class D4TargetTest(unittest.TestCase):
         self.assertIsNotNone(host.state.load()["shot_id"])
         self.assertIsNone(vm.state.load()["shot_id"])
 
+    def test_vm_auto_reopens_after_close_host_does_not(self):
+        # Owned vm desktop: idle close must not strand the helper at
+        # NEEDS_OPEN (observed live); host keeps the guard.
+        vm = self.helper("vm")
+        vm.screenshot()
+        vm.close()
+        info = vm.screenshot()  # auto-opens again, same lease
+        self.assertTrue(info["opened_session"])
+
     def test_lr_on_vm_refused_before_request(self):
         vm = self.helper("vm")
         with self.assertRaises(HelperError) as cm:
