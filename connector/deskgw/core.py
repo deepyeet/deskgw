@@ -35,7 +35,9 @@ LR_READ_OPS = frozenset({"status", "search", "preview", "develop-plan"})
 # typed text, image bytes, paths, or secrets into the chain. Unknown event
 # or unknown field raises PolicyError before anything is written.
 AUDIT_SCHEMA = {
-    "lease_arm": {"scope", "mode", "minutes", "reason", "lease_id"},
+    "lease_arm": {"scope", "mode", "minutes", "reason", "lease_id",
+                  "source"},
+    "session_idle_close": {"scope", "mode", "lease_id"},
     "lease_expire": {"scope", "mode", "lease_id"},
     "lease_idle_revoke": {"scope", "mode", "lease_id"},
     "lease_revoke": {"scope", "mode", "lease_id", "why"},
@@ -281,13 +283,21 @@ class AuditLog:
 
 
 class LeaseManager:
-    """Leases: lr-write (idle-exempt) and host view/control (idle 10m).
+    """Leases: lr-write (idle-exempt) and host view/control.
 
-    on_lease_end(scope, why, lease_dict) callbacks fire outside the lease
-    lock whenever a lease ends for any reason (expire/idle/revoke/kill), so
-    the host service can tear the session down. Callbacks must not raise;
-    exceptions are swallowed (the host service also re-checks the lease on
-    every operation).
+    Host idle (U10, corrected): 10 idle minutes closes the RDP
+    session and marks the lease suspended until its ORIGINAL
+    expiry -- it does not revoke the lease, and owner live-view
+    frames are not activity. Reopening the session (no re-arm)
+    clears the mark and raises the epoch; expiry never moves.
+    STOP/kill/revoke/session-loss/restart still end the lease.
+
+    on_lease_end(scope, why, lease_dict) callbacks fire outside the
+    lease lock whenever a lease ends (expire/revoke/kill);
+    on_lease_suspend callbacks fire on idle suspend so the host
+    service tears the session down while the lease survives.
+    Callbacks must not raise; exceptions are swallowed (the host
+    service also re-checks the lease on every operation).
 
     Audit-failure policy (review M3): granting requires audit -- arm and
     clear_kill audit *before* mutating, so an audit failure (disk full)
@@ -309,12 +319,25 @@ class LeaseManager:
         self._leases = {}  # scope -> {expires,last_used,reason,armed_at,mode,lease_id}
         self.killed = False
         self._end_callbacks = []
+        self._suspend_callbacks = []
         self._timer = None
         self._timer_stop = threading.Event()
 
     def on_lease_end(self, fn):
         self._end_callbacks.append(fn)
         return fn
+
+    def on_lease_suspend(self, fn):
+        self._suspend_callbacks.append(fn)
+        return fn
+
+    def _fire_suspend(self, suspended):
+        for scope, lease in suspended:
+            for fn in list(self._suspend_callbacks):
+                try:
+                    fn(scope, dict(lease))
+                except Exception:
+                    pass
 
     def _fire_end(self, ended):
         for scope, why, lease in ended:
@@ -324,7 +347,10 @@ class LeaseManager:
                 except Exception:
                     pass
 
-    def arm(self, scope, minutes=DEFAULT_MINUTES, reason="", mode=None):
+    def arm(self, scope, minutes=DEFAULT_MINUTES, reason="", mode=None,
+            source="ctl"):
+        if source not in ("ctl", "owner_page"):
+            raise PolicyError("bad arm source")
         if scope == "host" and not self.host_enabled:
             raise PolicyError("scope 'host' disabled (host_rdp.enabled is false)")
         if scope not in LEASE_SCOPES:
@@ -346,26 +372,29 @@ class LeaseManager:
             raise PolicyError("reason max 200 chars")
         if scope == "host" and mode == "control" and not reason.strip():
             raise PolicyError("control lease requires a reason")
-        ended = []
+        ended, suspended = [], []
         try:
             with self._lock:
                 if self.killed:
                     raise PolicyError("kill switch active")
-                ended = self._sweep_locked()
+                ended, suspended = self._sweep_locked()
                 if scope in self._leases:
                     raise PolicyError("lease already active; no renewal or mode upgrade")
                 now = self.clock()
                 lease = {"armed_at": now, "expires": now + minutes * 60,
                          "last_used": now, "reason": reason,
-                         "mode": mode, "lease_id": secrets.token_hex(8)}
+                         "mode": mode, "lease_id": secrets.token_hex(8),
+                         "suspended": False, "source": source}
                 # Audit before insert: audit failure grants no lease (M3).
                 self.audit.append("lease_arm", {
                     "scope": scope, "mode": mode, "minutes": minutes,
-                    "reason": reason, "lease_id": lease["lease_id"]})
+                    "reason": reason, "lease_id": lease["lease_id"],
+                    "source": source})
                 self._leases[scope] = lease
                 result = dict(lease)
         finally:
             # Swept leases tear down even if this arm was refused/unaudited.
+            self._fire_suspend(suspended)
             self._fire_end(ended)
         return result
 
@@ -378,8 +407,11 @@ class LeaseManager:
             pass
 
     def _sweep_locked(self):
+        """(ended, suspended). Expiry ends even a suspended lease
+        at its original minute; idle suspends a host lease once
+        (session teardown via callback) and never extends it."""
         now = self.clock()
-        ended = []
+        ended, suspended = [], []
         for scope in list(self._leases):
             l = self._leases[scope]
             if now >= l["expires"]:
@@ -388,18 +420,21 @@ class LeaseManager:
                 self._audit_end("lease_expire", {
                     "scope": scope, "mode": l.get("mode"),
                     "lease_id": l.get("lease_id")})
-            elif scope not in IDLE_EXEMPT and now - l["last_used"] >= IDLE_SECONDS:
-                del self._leases[scope]
-                ended.append((scope, "idle", l))
-                self._audit_end("lease_idle_revoke", {
+            elif scope not in IDLE_EXEMPT \
+                    and not l.get("suspended") \
+                    and now - l["last_used"] >= IDLE_SECONDS:
+                l["suspended"] = True
+                suspended.append((scope, l))
+                self._audit_end("session_idle_close", {
                     "scope": scope, "mode": l.get("mode"),
                     "lease_id": l.get("lease_id")})
-        return ended
+        return ended, suspended
 
     def sweep(self):
         """Proactive expiry/idle enforcement; timer thread calls this."""
         with self._lock:
-            ended = self._sweep_locked()
+            ended, suspended = self._sweep_locked()
+        self._fire_suspend(suspended)
         self._fire_end(ended)
         return [s for s, _, _ in ended]
 
@@ -430,73 +465,93 @@ class LeaseManager:
 
     def active(self, scope):
         with self._lock:
-            ended = self._sweep_locked()
+            ended, suspended = self._sweep_locked()
             ok = scope in self._leases
+        self._fire_suspend(suspended)
         self._fire_end(ended)
         return ok
 
     def get(self, scope):
         with self._lock:
-            ended = self._sweep_locked()
+            ended, suspended = self._sweep_locked()
             lease = self._leases.get(scope)
             result = dict(lease) if lease else None
+        self._fire_suspend(suspended)
         self._fire_end(ended)
         return result
 
-    def require(self, scope, mode=None):
+    def require(self, scope, mode=None, allow_suspended=False):
         """Authorize + touch idle timer. Raises PolicyError if not leased.
         mode='control' requires a control host lease; mode='view' accepts
-        either host mode. Returns the lease dict."""
+        either host mode. A suspended (idle-closed) lease authorizes
+        only session reopen/close (allow_suspended=True) and does
+        not touch idle until resume() on a successful reopen.
+        Returns the lease dict."""
         if scope not in LEASE_SCOPES:
             return None
-        ended = []
+        ended, suspended = [], []
         try:
             with self._lock:
-                ended = self._sweep_locked()
+                ended, suspended = self._sweep_locked()
                 lease = self._leases.get(scope)
                 if lease is None or self.killed:
                     self._audit_end("lease_denied", {"scope": scope, "mode": mode})
                     raise PolicyError(f"no active {scope} lease")
+                if mode not in (None, "view", "control"):
+                    raise PolicyError(f"bad mode {mode!r}")
                 if mode == "control" and lease.get("mode") != "control":
                     self._audit_end("lease_denied", {"scope": scope, "mode": mode})
                     raise PolicyError("host lease is view-only; control required")
-                if mode not in (None, "view", "control"):
-                    raise PolicyError(f"bad mode {mode!r}")
-                lease["last_used"] = self.clock()
+                if lease.get("suspended") and not allow_suspended:
+                    raise PolicyError(
+                        "host lease suspended (idle); reopen session")
+                if not lease.get("suspended"):
+                    lease["last_used"] = self.clock()
                 return dict(lease)
         finally:
+            self._fire_suspend(suspended)
+            self._fire_end(ended)
+
+    def resume(self, scope, lease_id):
+        """Clear the suspended mark after a successful reopen of
+        the same lease and restart its idle timer. Expiry is
+        untouched. False if that lease is no longer current."""
+        ended, suspended = [], []
+        try:
+            with self._lock:
+                ended, suspended = self._sweep_locked()
+                lease = self._leases.get(scope)
+                if lease is None or self.killed \
+                        or lease.get("lease_id") != lease_id:
+                    return False
+                lease["suspended"] = False
+                lease["last_used"] = self.clock()
+                return True
+        finally:
+            self._fire_suspend(suspended)
             self._fire_end(ended)
 
     def touch(self, scope):
         with self._lock:
             lease = self._leases.get(scope)
-            if lease is not None:
+            if lease is not None and not lease.get("suspended"):
                 lease["last_used"] = self.clock()
-
-    def touch_if(self, scope, lease_id):
-        """Reset the idle timer only if `lease_id` is still the
-        current lease (U10): activity under a lease that has since
-        been replaced must not keep its successor alive."""
-        with self._lock:
-            lease = self._leases.get(scope)
-            if lease is not None and lease.get("lease_id") == lease_id:
-                lease["last_used"] = self.clock()
-                return True
-            return False
 
     def require_any(self, scopes):
-        """Authorize if any scope leased."""
-        ended = []
+        """Authorize if any scope leased (suspended does not count)."""
+        ended, suspended = [], []
         try:
             with self._lock:
-                ended = self._sweep_locked()
+                ended, suspended = self._sweep_locked()
                 for scope in scopes:
-                    if scope in self._leases:
-                        self._leases[scope]["last_used"] = self.clock()
+                    lease = self._leases.get(scope)
+                    if lease is not None and not lease.get("suspended"):
+                        lease["last_used"] = self.clock()
                         return scope
                 self._audit_end("lease_denied", {"scopes": list(scopes)})
                 raise PolicyError(f"no active lease for any of {list(scopes)}")
         finally:
+            self._fire_suspend(suspended)
             self._fire_end(ended)
 
     def revoke(self, scope, why="revoke"):
@@ -531,15 +586,18 @@ class LeaseManager:
 
     def status(self):
         with self._lock:
-            ended = self._sweep_locked()
+            ended, suspended = self._sweep_locked()
             now = self.clock()
             result = {"killed": self.killed,
                       "leases": {s: {"expires_in": int(l["expires"] - now),
                                      "idle_in": None if s in IDLE_EXEMPT else
+                                     0 if l.get("suspended") else
                                      int(IDLE_SECONDS - (now - l["last_used"])),
                                      "mode": l.get("mode"),
+                                     "suspended": bool(l.get("suspended")),
                                      "lease_id": l.get("lease_id")}
                                  for s, l in self._leases.items()}}
+        self._fire_suspend(suspended)
         self._fire_end(ended)
         return result
 

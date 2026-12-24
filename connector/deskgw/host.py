@@ -423,6 +423,7 @@ class HostService:
         self._tls = threading.local()
         gateway.host = self
         gateway.leases.on_lease_end(self._on_lease_end)
+        gateway.leases.on_lease_suspend(self._on_lease_suspend)
         gateway.audit.timing_hook = lambda dur: self._record("audit", dur)
         self._checks = self.run_selfcheck()
 
@@ -519,6 +520,15 @@ class HostService:
             self._connect_failures = 0
             self._connect_failure_lease = None
             self._teardown(f"lease_{why}", revoke=False)
+
+    def _on_lease_suspend(self, scope, lease):
+        """Idle 10m (U10): tear the RDP session down exactly as a
+        lease end would, but the lease itself stays suspended
+        until its original expiry; reopen needs no re-arm."""
+        if scope == "host":
+            self._connect_failures = 0
+            self._connect_failure_lease = None
+            self._teardown("idle_close", revoke=False)
 
     def _begin_teardown(self):
         """Atomically invalidate in-flight ops and detach the adapter.
@@ -628,6 +638,7 @@ class HostService:
         if lease is not None:
             out["lease"] = {"mode": lease.get("mode"),
                             "lease_id": lease.get("lease_id"),
+                            "suspended": bool(lease.get("suspended")),
                             "seconds_remaining": max(
                                 0, int(lease["expires"] - self.clock()))}
         return out
@@ -636,9 +647,10 @@ class HostService:
         self._require_enabled()
         if self.gw.leases.killed:
             raise HostError(403, "KILLED")
-        lease = self._require_lease("view")
+        lease = self._require_lease("view", allow_suspended=True)
         sess = self.gw.sessions.get("host")
-        if sess["state"] == "READY" and self._adapter is not None:
+        if sess["state"] == "READY" and self._adapter is not None \
+                and not lease.get("suspended"):
             return {"state": "READY", "epoch": sess["epoch"],
                     "lease_id": lease["lease_id"], "mode": lease["mode"]}
         if not self._acquire_op_lock():
@@ -752,6 +764,10 @@ class HostService:
                 or self.gw.sessions.get("host")["state"] != "READY":
             abort(adapter, "stopped_during_connect")
             raise HostError(409, "STOPPED")
+        # Successful (re)open clears the idle-suspended mark and
+        # restarts idle; expiry never moves (U10). Epoch already
+        # raised in sessions.open, so old base shots are refused.
+        self.gw.leases.resume("host", lease["lease_id"])
         self._connect_failures = 0
         self._connect_failure_lease = None
         self._last_error = None
@@ -760,7 +776,7 @@ class HostService:
 
     def session_close(self):
         self._require_enabled()
-        self._require_lease("view")
+        self._require_lease("view", allow_suspended=True)
         adapter, view = self._begin_teardown()
         if adapter is not None:
             try:
@@ -772,10 +788,21 @@ class HostService:
         return {"state": "CLOSED", "epoch": sess["epoch"]}
 
     # -- helpers ------------------------------------------------------------
-    def _require_lease(self, mode):
+    def _require_lease(self, mode, allow_suspended=False):
         try:
-            return self.gw.leases.require("host", mode=mode)
+            return self.gw.leases.require(
+                "host", mode=mode, allow_suspended=allow_suspended)
         except PolicyError as e:
+            lease = self.gw.leases.get("host")
+            if lease is not None and lease.get("suspended") \
+                    and not allow_suspended \
+                    and (mode != "control"
+                         or lease.get("mode") == "control"):
+                # Suspended is not unleased: the fix is reopen,
+                # not re-arm (U10). Never authorize the op itself.
+                raise HostError(409, "SESSION_NOT_READY",
+                                "lease suspended (idle); reopen") \
+                    from None
             raise HostError(403, "LEASE_REQUIRED", str(e)) from None
 
     def _require_ready(self):
@@ -1768,7 +1795,8 @@ class HostService:
         lease = self.gw.leases.get("host")
         sess = self.gw.sessions.get("host")
         gen, adapter = self._gen, self._adapter
-        if lease is None or sess["state"] != "READY" or adapter is None:
+        if lease is None or lease.get("suspended") \
+                or sess["state"] != "READY" or adapter is None:
             raise HostError(409, "NO_ACTIVE_SESSION")
         if self._acquire_op_lock():
             try:
@@ -1812,11 +1840,10 @@ class HostService:
                     self._view = None
                     raise
             self._view["frames"] += 1
-        # Owner live viewing is activity, not idle (U10): frames
-        # keep the lease alive for as long as the owner watches.
-        # Status polling still does not touch the idle timer (U2),
-        # and expiry/revoke/STOP are unaffected.
-        self.gw.leases.touch_if("host", lease["lease_id"])
+        # Live-view frames are NOT activity (U10 corrected): idle
+        # closes the session and suspends the lease even while
+        # the owner watches. Status polling likewise never
+        # touches the idle timer (U2).
         return jpeg
 
     def _end_view(self, view):

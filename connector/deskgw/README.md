@@ -64,9 +64,12 @@ sudo -u deskgw /opt/deskgw/current/bin/deskgwctl arm host --minutes 30
 sudo -u deskgw /opt/deskgw/current/bin/deskgwctl arm host --control --minutes 15 --reason edits
 sudo -u deskgw /opt/deskgw/current/bin/deskgwctl revoke host
 ```
-Lease expiry/idle enforced by a 5s timer thread that tears the session
-down proactively. Owner live-view frames count as activity and keep the
-lease (U10); status polling does not reset the idle timer. Tests: `python3 -m unittest discover -s deskgw/tests -v`.
+Lease expiry/idle enforced by a 5s timer thread. Idle 10m closes the
+RDP session and suspends the lease until its original expiry (U10
+corrected): reopening needs no re-arm, raises the epoch, and clears
+the mark; live-view frames and status polling are not activity.
+Expiry/STOP/kill/session-loss/restart end the lease. Tests:
+`python3 -m unittest discover -s deskgw/tests -v`.
 
 Refused input never revokes (U1): the whole batch is validated up front
 against the adapter's own chord/type rules (`BAD_BATCH` + gateway-written

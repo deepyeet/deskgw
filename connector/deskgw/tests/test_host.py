@@ -234,39 +234,108 @@ class TestHostLease(unittest.TestCase):
             gw.authorize_desktop("host", input_op=True)
 
     def test_expiry_and_idle_teardown_via_sweep(self):
+        # U10 corrected: idle closes the session and suspends the
+        # lease until its original expiry; it does not revoke.
         gw, svc, adapters, clock = make()
-        arm_open(gw, svc)
+        opened = arm_open(gw, svc, mode="control", minutes=30)
+        shot = svc.screenshot()
         self.assertEqual(gw.sessions.get("host")["state"], "READY")
         clock.t += 601  # idle 10m, no calls in between
         gw.leases.sweep()
-        self.assertFalse(gw.leases.active("host"))
+        lease = gw.leases.get("host")
+        self.assertIsNotNone(lease)
+        self.assertTrue(lease["suspended"])
+        self.assertEqual(lease["lease_id"], opened["lease_id"])
         self.assertEqual(gw.sessions.get("host")["state"], "CLOSED")
         self.assertIn(("disconnect",), adapters[0].calls)
         self.assertEqual(len(svc.cache), 0)
-        # expiry likewise
-        arm_open(gw, svc, minutes=30)
+        status = svc.status()
+        self.assertTrue(status["lease"]["suspended"])
+        self.assertEqual(status["lease"]["seconds_remaining"],
+                         30 * 60 - 601)
+        # Ops while suspended: SESSION_NOT_READY (reopen), not
+        # LEASE_REQUIRED (re-arm), and zero input.
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": shot.shot_id, "ops": [
+                {"op": "move", "x": 1, "y": 1}]})
+        self.assertEqual(cm.exception.code, "SESSION_NOT_READY")
+        with self.assertRaises(HostError) as cm:
+            svc.screenshot()
+        self.assertEqual(cm.exception.code, "SESSION_NOT_READY")
+        # No renewal/re-arm while suspended.
+        with self.assertRaises(PolicyError):
+            gw.leases.arm("host", 30, "again", mode="control")
+        # Reopen without re-arm: epoch raises, mark clears, old
+        # base shot refused, expiry unchanged.
+        reopened = svc.session_open()
+        self.assertEqual(reopened["lease_id"], opened["lease_id"])
+        self.assertEqual(reopened["epoch"], opened["epoch"] + 1)
+        self.assertFalse(gw.leases.get("host")["suspended"])
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": shot.shot_id, "ops": [
+                {"op": "move", "x": 1, "y": 1}]})
+        self.assertEqual(cm.exception.code, "STALE_VIEW")
         svc.screenshot()
         self.assertEqual(len(svc.cache), 1)
-        clock.t += 31 * 60
+        # Expiry at the original minute ends it for good.
+        clock.t += 30 * 60 - 601
         gw.leases.sweep()
         self.assertFalse(gw.leases.active("host"))
         self.assertEqual(len(svc.cache), 0)
+        with self.assertRaises(HostError) as cm:
+            svc.session_open()
+        self.assertEqual(cm.exception.code, "LEASE_REQUIRED")
 
-    def test_live_view_keeps_lease_idle_still_revokes(self):
-        # U10: owner watching the live view is activity and keeps
-        # the lease; once viewing stops, idle revoke still applies.
+    def test_idle_suspended_expiry_and_stop_end_lease(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc, minutes=30)
+        clock.t += 601
+        gw.leases.sweep()
+        self.assertTrue(gw.leases.get("host")["suspended"])
+        clock.t += 30 * 60  # past original expiry while suspended
+        gw.leases.sweep()
+        self.assertIsNone(gw.leases.get("host"))
+        # STOP while suspended ends the lease (no reopen after).
+        arm_open(gw, svc, minutes=30)
+        clock.t += 601
+        gw.leases.sweep()
+        self.assertTrue(gw.leases.get("host")["suspended"])
+        self.assertTrue(gw.stop_host(source="ctl"))
+        self.assertIsNone(gw.leases.get("host"))
+        # Failed reopen keeps the lease suspended for a retry;
+        # close while suspended is allowed and does not resume.
+        arm_open(gw, svc, minutes=30)
+        clock.t += 601
+        gw.leases.sweep()
+        real_factory = svc._factory
+        def failing_factory(mode):
+            a = real_factory(mode)
+            a.fail_connect = True
+            return a
+        svc._factory = failing_factory
+        with self.assertRaises(HostError):
+            svc.session_open()
+        self.assertTrue(gw.leases.get("host")["suspended"])
+        svc._factory = real_factory
+        self.assertEqual(svc.session_close()["state"], "CLOSED")
+        self.assertTrue(gw.leases.get("host")["suspended"])
+        svc.session_open()
+        self.assertFalse(gw.leases.get("host")["suspended"])
+
+    def test_live_view_frames_are_not_activity(self):
+        # U10 corrected (bb1d88a was wrong): owner watching does
+        # not reset idle; the session closes and lease suspends.
         gw, svc, adapters, clock = make()
         arm_open(gw, svc, minutes=60)
         clock.t += 500
         svc.live_frame()
-        clock.t += 500  # 1000s since arm, 500s since last frame
+        clock.t += 500  # 1000s since arm/open, 500s since frame
         gw.leases.sweep()
-        self.assertTrue(gw.leases.active("host"))
-        self.assertEqual(gw.sessions.get("host")["state"], "READY")
-        clock.t += 601  # no frames since: idle revoke as before
-        gw.leases.sweep()
-        self.assertFalse(gw.leases.active("host"))
+        self.assertTrue(gw.leases.get("host")["suspended"])
         self.assertEqual(gw.sessions.get("host")["state"], "CLOSED")
+        with self.assertRaises(HostError) as cm:
+            svc.live_frame()
+        self.assertEqual(cm.exception.code, "NO_ACTIVE_SESSION")
 
     def test_timer_thread_proactive(self):
         gw, svc, adapters, clock = make()
@@ -1173,8 +1242,10 @@ class TestErrorsSelfcheckTimingsU2(unittest.TestCase):
                 self.assertIn("total;dur=", hdr["Server-Timing"])
             clock.t += 101  # 601s idle since arm, despite status calls
             code, _, body, _ = api.handle("GET", "/v1/host/status", AUTH)
-            self.assertIsNone(json.loads(body)["lease"])
-            self.assertFalse(gw.leases.active("host"))
+            lease = json.loads(body)["lease"]
+            self.assertTrue(lease["suspended"])  # U10: not revoked
+            self.assertEqual(lease["seconds_remaining"], 1199)
+            self.assertTrue(gw.leases.active("host"))
 
     def test_leased_responses_carry_timing_headers(self):
         gw, svc, adapters, _ = make()
@@ -1885,16 +1956,19 @@ class TestReviewRegressions(unittest.TestCase):
         arm_open(gw, svc)
         svc.screenshot()
         self.assertEqual(len(svc.cache), 1)
-        self._fail_audit(gw, {"lease_idle_revoke", "lease_expire",
+        self._fail_audit(gw, {"session_idle_close", "lease_expire",
                               "session_close"})
-        clock.t += 601  # idle expiry
+        clock.t += 601  # idle: suspend + disconnect despite audit
         gw.leases.sweep()  # timer path: must disconnect despite audit
-        self.assertFalse(gw.leases.active("host"))
+        self.assertTrue(gw.leases.get("host")["suspended"])
         self.assertIn(("disconnect",), adapters[0].calls)
         self.assertFalse(adapters[0].connected)
         self.assertIsNone(svc._adapter)
         self.assertEqual(gw.sessions.get("host")["state"], "CLOSED")
         self.assertEqual(len(svc.cache), 0)
+        clock.t += 3600  # expiry audit failure still ends the lease
+        gw.leases.sweep()
+        self.assertIsNone(gw.leases.get("host"))
 
     def test_m3_revoke_and_kill_audit_failure_still_tear_down(self):
         gw, svc, adapters, _ = make()

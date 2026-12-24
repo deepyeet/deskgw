@@ -67,14 +67,17 @@ Rules (extending `LeaseManager`, which today leases only `lr-write`):
   arm, extend, or re-arm.
 - `deskgwctl arm host [--control] [--minutes N] [--reason TEXT]`.
   Default 30 minutes, maximum 60, idle timeout 10 minutes (host is *not*
-  exempt from idle revoke the way `lr-write` is). No renewal: arming while
+  idle-exempt the way `lr-write` is; U10: idle closes the session and
+  suspends the lease until its original expiry, reopening without
+  re-arm raises the epoch). No renewal: arming while
   a host lease is active is refused, including mode upgrade.
 - Reason is required for `control`, optional for `view`, max 200 chars,
   and is written to audit (today `arm` audits scope/minutes only; the
   reason is stored in memory and lost — fix as part of this work, for
   `lr-write` too).
-- Expiry, idle timeout, owner STOP/revoke, kill switch, and unexpected
-  session loss all revoke the lease *and* tear the session down
+- Expiry, owner STOP/revoke, kill switch, and unexpected
+  session loss all revoke the lease *and* tear the session down;
+  idle timeout tears the session down and suspends the lease (U10)
   (disconnect, clear screenshot cache, verify daemon gone; section 5).
   Enforcement must be proactive: a gateway timer thread sweeps at least
   every 5 s. Today `_sweep_locked` runs only when some call touches the
@@ -367,7 +370,7 @@ carries the new events. Requirements beyond today:
   future caller cannot smuggle typed text, screenshot bytes, paths, or
   secrets into `data` (today `AuditLog.append` accepts any dict).
 - Events: `lease_arm` (scope, mode, minutes, reason, lease_id),
-  `lease_expire|lease_idle_revoke|lease_revoke|lease_denied`, `stop`,
+  `lease_expire|session_idle_close|lease_revoke|lease_denied`, `stop`,
   `kill|kill_clear`, `session_open|session_ready|session_close|
   session_lost|daemon_kill`, `screenshot` (hash only), `batch_intent`,
   `batch_outcome`, `view_start|view_stop`, `credential_provisioned|
