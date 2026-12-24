@@ -69,8 +69,12 @@ def _tailnet_host(host):
     except ValueError:
         raise PolicyError("host_rdp.host must be a tailnet FQDN (*.ts.net) "
                           "or tailnet IP") from None
-    if ip in ipaddress.ip_network("100.64.0.0/10") \
-            or ip in ipaddress.ip_network("fd7a:115c:a1e0::/48"):
+    # IPv6 refused here (review): TargetConfig/endpoint/cert-trust
+    # shapes are host:port with no brackets, so a tailnet IPv6 host
+    # validated here and then failed every connect as UNKNOWN --
+    # counted toward the lease revoke. Use the *.ts.net name or the
+    # 100.64/10 address instead.
+    if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
         return host
     raise PolicyError("host_rdp.host must be a tailnet FQDN (*.ts.net) "
                       "or tailnet IP")
@@ -385,7 +389,11 @@ class HostService:
         self._state_lock = threading.Lock()
         self._gen = 0
         self._adapter = None
+        # Counted connect failures are per lease (review): failures
+        # under a lease that ended must not revoke the next lease on
+        # its first failure.
         self._connect_failures = 0
+        self._connect_failure_lease = None
         self._view = None  # {lease_id, epoch, frames, started}
         # U2: last adapter failure detail for stderr/deskgwctl status
         # only (never HTTP); health from the startup self-check, which
@@ -487,6 +495,8 @@ class HostService:
 
     def _on_lease_end(self, scope, why, lease):
         if scope == "host":
+            self._connect_failures = 0
+            self._connect_failure_lease = None
             self._teardown(f"lease_{why}", revoke=False)
 
     def _begin_teardown(self):
@@ -690,9 +700,13 @@ class HostService:
             # (U2): pin, password, daemon, cert and CLI faults are
             # owner-fixable and keep the lease for a retry.
             if reason in COUNTED_CONNECT_REASONS:
+                if self._connect_failure_lease != lease["lease_id"]:
+                    self._connect_failure_lease = lease["lease_id"]
+                    self._connect_failures = 0
                 self._connect_failures += 1
                 if self._connect_failures >= MAX_CONNECT_FAILURES:
                     self._connect_failures = 0
+                    self._connect_failure_lease = None
                     self.gw.leases.revoke_host("connect_failures")
             if isinstance(e, HostError) and e.code == "CONNECT_FAILED":
                 raise
@@ -718,6 +732,7 @@ class HostService:
             abort(adapter, "stopped_during_connect")
             raise HostError(409, "STOPPED")
         self._connect_failures = 0
+        self._connect_failure_lease = None
         self._last_error = None
         return {"state": "READY", "epoch": ready["epoch"],
                 "lease_id": lease["lease_id"], "mode": lease["mode"]}
@@ -869,9 +884,31 @@ class HostService:
                 with self._timed("encode"):  # crop decode+PNG encode
                     data = crop_png(data, region)
             except ImagingUnavailable as e:
+                if reason_for_error(e) != "PILLOW_MISSING":
+                    self.frames.evict(frame)
                 raise HostError(501, "REGION_UNAVAILABLE",
                                 reason=reason_for_error(e)) from None
             w, h = region[2], region[3]
+        else:
+            # Decode-validate before caching (review: corrupt
+            # post-shot): _capture checks only the PNG header, so a
+            # frame with a valid IHDR and garbage body was cached,
+            # returned as the batch post-shot, and then failed every
+            # stale check as the next base. A corrupt frame is
+            # FRAME_UNREADABLE, evicted from the frame store, never
+            # cached; session and lease are kept (U1). Pillow absent
+            # is not corruption: a view screenshot stays a PNG
+            # passthrough, as before. The grey decode is cached on
+            # the frame, so the next stale check reuses it.
+            try:
+                with self._timed("decode"):
+                    frame.grey()
+            except ImagingUnavailable as e:
+                if reason_for_error(e) != "PILLOW_MISSING":
+                    self.frames.evict(frame)
+                    self._note_error("FRAME_UNREADABLE", "CLI_ERROR", e)
+                    raise HostError(502, "FRAME_UNREADABLE",
+                                    reason="CLI_ERROR") from None
         if self._stopped(gen) or not self._lease_current(lease["lease_id"]):
             raise HostError(409, "STOPPED")
         shot = self.cache.make(data, sess["epoch"], region, w, h,
@@ -1004,6 +1041,12 @@ class HostService:
                             409, "STALE_VIEW",
                             f"{label} changed {frac:.1%} since base_shot")
         except ImagingUnavailable as e:
+            if reason_for_error(e) != "PILLOW_MISSING":
+                # Corrupt fresh or base frame: neither may be served
+                # again (frame store / shot cache), or every retry
+                # fails the same way instead of recapturing/re-planning.
+                self.frames.evict(fresh)
+                self.cache.delete(base.shot_id)
             self._note_error("IMAGING_UNAVAILABLE", reason_for_error(e), e)
             raise HostError(501, "IMAGING_UNAVAILABLE",
                             reason=reason_for_error(e)) from None

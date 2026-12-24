@@ -247,6 +247,29 @@ class ReasonU2Tests(unittest.TestCase):
             with self.assertRaises(PolicyError) as cm:
                 a._read_password()
             self.assertEqual(cm.exception.reason,"PASSWORD_FILE")
+    def test_spawn_oserror_reason_binary_unreadable(self):
+        # Review: Popen OSError (binary deleted/not executable) had
+        # no reason -> UNKNOWN -> counted toward the lease revoke.
+        def runner(argv,stdin,timeout):
+            raise OSError(13,"Permission denied")
+        a=RdpAdapter(Path("/nonexistent/agent"),cfg(profile="vm"),runner=runner)
+        with self.assertRaises(AdapterError) as cm: a.status()
+        self.assertEqual(cm.exception.reason,"BINARY_UNREADABLE")
+        with self.assertRaises(AdapterError) as cm: a.type_text("secret")
+        self.assertEqual(cm.exception.reason,"BINARY_UNREADABLE")
+        self.assertNotIn("secret",str(cm.exception))
+    def test_pin_check_lstats_before_reading(self):
+        with tempfile.TemporaryDirectory() as td:
+            td=Path(td); b=td/"bin"; b.write_bytes(b"fake")
+            pin=hashlib.sha256(b"fake").hexdigest()
+            link=td/"link"; link.symlink_to(b)
+            with self.assertRaises(AdapterError) as cm:
+                RdpAdapter(link,cfg(),binary_sha256=pin)
+            self.assertEqual(cm.exception.reason,"BINARY_UNREADABLE")
+            fifo=td/"fifo"; os.mkfifo(fifo)
+            with self.assertRaises(AdapterError) as cm:
+                RdpAdapter(fifo,cfg(),binary_sha256=pin)  # must not hang
+            self.assertEqual(cm.exception.reason,"BINARY_UNREADABLE")
     def test_cli_failure_reasons_by_subcommand(self):
         import subprocess as sp
         for sub,want in (("cert","CERT_TRUST"),("connect","CONNECT_REJECTED"),

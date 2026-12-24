@@ -19,11 +19,17 @@ from .selfcheck import run_selfcheck
 
 
 def _load_config(path):
+    # lstat regular/size first: a FIFO/dir at the config path must
+    # refuse, not hang the selfcheck/daemon on open (review).
     st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or (st.st_mode & 0o077):
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) \
+            or (st.st_mode & 0o077) or st.st_size > (1 << 20):
         raise PolicyError("config must be regular file mode 0600, no symlink")
     with open(path) as f:
-        return json.load(f)
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        raise PolicyError("config must be a JSON object")
+    return cfg
 
 
 def main(argv=None):
@@ -53,7 +59,17 @@ def main(argv=None):
         print(out["pairing_code"])
         return 0
     if args.cmd == "selfcheck":
-        cfg = _load_config(args.config)
+        # Always one JSON list on stdout, exit 1 on any failure
+        # (review): a missing/unreadable/malformed config is a failed
+        # check, not a traceback. Detail goes to stderr only.
+        try:
+            cfg = _load_config(args.config)
+        except Exception as e:
+            print(f"deskgw selfcheck: config unreadable: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
+            print(json.dumps([{"name": "config", "ok": False,
+                               "reason": "UNKNOWN"}]))
+            return 1
         try:
             host_cfg = HostConfig.from_dict(cfg.get("host_rdp"))
         except PolicyError as e:
@@ -62,7 +78,14 @@ def main(argv=None):
             print(json.dumps([{"name": "host_config", "ok": False,
                                "reason": "UNKNOWN"}]))
             return 1
-        checks = run_selfcheck(host_cfg)
+        try:
+            checks = run_selfcheck(host_cfg)
+        except Exception as e:
+            print(f"deskgw selfcheck: check failed to run: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
+            print(json.dumps([{"name": "selfcheck", "ok": False,
+                               "reason": "UNKNOWN"}]))
+            return 1
         print(json.dumps(checks))
         return 0 if all(c["ok"] for c in checks) else 1
     if args.cmd == "host-config":

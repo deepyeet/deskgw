@@ -111,15 +111,59 @@ def _check_pillow():
     return _check("pillow", True)
 
 
+MAX_BINARY_BYTES = 256 << 20
+MAX_PASSWORD_BYTES = 4096  # adapter._read_password bound
+
+
+def _mode_allows(st, bits):
+    """Would euid get `bits` (r=4,w=2,x=1) from st's mode bits?
+    Mode-bit logic, not os.access: root bypasses access checks, and
+    the check must mean the same thing whoever runs selfcheck."""
+    if st.st_uid == os.geteuid():
+        return stat.S_IMODE(st.st_mode) >> 6 & bits == bits
+    groups = {os.getegid(), *os.getgroups()}
+    if st.st_gid in groups:
+        return stat.S_IMODE(st.st_mode) >> 3 & bits == bits
+    return stat.S_IMODE(st.st_mode) & bits == bits
+
+
 def _check_binary_pin(cfg):
+    """lstat first (review): opening whatever the path points at
+    hangs on a FIFO, follows a symlink swap, and hashes an unbounded
+    file. The binary must be a regular non-symlink file, non-empty,
+    bounded, and readable+executable by euid, before any byte is read;
+    the read itself is O_NOFOLLOW and size-bounded."""
     pin = (getattr(cfg, "binary_sha256", "") or "").lower()
     if not re.fullmatch(r"[0-9a-f]{64}", pin):
         return _check("binary_pin", False, "BINARY_PIN_MISMATCH")
+    try:
+        st = os.lstat(cfg.binary)
+    except (OSError, TypeError, ValueError):
+        return _check("binary_pin", False, "BINARY_UNREADABLE")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) \
+            or not 0 < st.st_size <= MAX_BINARY_BYTES \
+            or not _mode_allows(st, 0o5):  # read + execute
+        return _check("binary_pin", False, "BINARY_UNREADABLE")
     h = hashlib.sha256()
     try:
-        with open(cfg.binary, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
+        fd = os.open(cfg.binary, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino) \
+                    or not stat.S_ISREG(fst.st_mode):
+                return _check("binary_pin", False, "BINARY_UNREADABLE")
+            remaining = MAX_BINARY_BYTES + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(1 << 20, remaining))
+                if not chunk:
+                    break
                 h.update(chunk)
+                remaining -= len(chunk)
+            if remaining == 0:
+                return _check("binary_pin", False, "BINARY_UNREADABLE")
+        finally:
+            os.close(fd)
     except (OSError, TypeError, ValueError):
         return _check("binary_pin", False, "BINARY_UNREADABLE")
     if h.hexdigest() != pin:
@@ -128,26 +172,53 @@ def _check_binary_pin(cfg):
 
 
 def _check_password_file(cfg):
-    """Shape only, via lstat: the password value is never read here."""
+    """Shape only, via lstat: the password value is never read here.
+    Size is part of the shape (review false-ready): an empty file --
+    or one past the adapter's bound -- passes every other check and
+    then fails every connect."""
     try:
         st = os.lstat(cfg.password_file)
     except (OSError, TypeError, ValueError):
         return _check("password_file", False, "PASSWORD_FILE")
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) \
             or stat.S_IMODE(st.st_mode) != 0o600 \
-            or st.st_uid != os.geteuid():
+            or st.st_uid != os.geteuid() \
+            or not 0 < st.st_size <= MAX_PASSWORD_BYTES:
         return _check("password_file", False, "PASSWORD_FILE")
     return _check("password_file", True)
 
 
 def _check_runtime_dir(cfg):
+    """Existing dir: euid-owned, exactly 0700 (review false-ready:
+    0500 passes a no-group/other test and then the daemon cannot
+    write its socket/overlay). Missing dir is OK when the nearest
+    existing ancestor lets euid create it -- the adapter makedirs
+    it 0700 and re-checks lstat there, and systemd normally creates
+    /run/deskgw before start; refusing to arm for a dir connect
+    would create is a false not-ready. A symlink at the path itself
+    is refused, missing or not."""
     try:
         st = os.lstat(cfg.runtime_dir)
+    except FileNotFoundError:
+        ancestor = Path(cfg.runtime_dir).parent
+        while True:
+            try:
+                ast = os.stat(ancestor)  # ancestors may be symlinks
+                break
+            except FileNotFoundError:
+                if ancestor.parent == ancestor:
+                    return _check("runtime_dir", False, "RUNTIME_DIR")
+                ancestor = ancestor.parent
+            except (OSError, TypeError, ValueError):
+                return _check("runtime_dir", False, "RUNTIME_DIR")
+        if not stat.S_ISDIR(ast.st_mode) or not _mode_allows(ast, 0o3):
+            return _check("runtime_dir", False, "RUNTIME_DIR")
+        return _check("runtime_dir", True)
     except (OSError, TypeError, ValueError):
         return _check("runtime_dir", False, "RUNTIME_DIR")
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) \
             or st.st_uid != os.geteuid() \
-            or stat.S_IMODE(st.st_mode) & 0o077:
+            or stat.S_IMODE(st.st_mode) & 0o777 != 0o700:
         return _check("runtime_dir", False, "RUNTIME_DIR")
     return _check("runtime_dir", True)
 

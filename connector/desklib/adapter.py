@@ -262,10 +262,30 @@ class RdpAdapter:
         if binary_sha256 is not None:
             if not _SHA256_RE.match(binary_sha256):
                 raise PolicyError("binary_sha256 must be sha256 hex", reason="BINARY_PIN_MISMATCH")
+            # lstat before reading (review): a FIFO/symlink/huge file
+            # at the binary path must refuse, not hang or be followed.
+            try:
+                st = os.lstat(binary)
+            except OSError as e:
+                raise AdapterError(f"cannot read binary for pin check: {e}", reason="BINARY_UNREADABLE")
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) \
+                    or not 0 < st.st_size <= (256 << 20):
+                raise AdapterError("binary is not a bounded regular file", reason="BINARY_UNREADABLE")
             h = hashlib.sha256()
             try:
-                with open(binary, "rb") as f:
-                    for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
+                fd = os.open(binary, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    remaining = (256 << 20) + 1
+                    while remaining > 0:
+                        chunk = os.read(fd, min(1 << 20, remaining))
+                        if not chunk: break
+                        h.update(chunk); remaining -= len(chunk)
+                    if remaining == 0:
+                        raise AdapterError("binary too large", reason="BINARY_UNREADABLE")
+                finally:
+                    os.close(fd)
+            except AdapterError:
+                raise
             except OSError as e:
                 raise AdapterError(f"cannot read binary for pin check: {e}", reason="BINARY_UNREADABLE")
             if h.hexdigest() != binary_sha256.lower():
@@ -299,7 +319,7 @@ class RdpAdapter:
                 st = os.lstat(self._runtime_dir)
                 if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) \
                         or st.st_uid != os.geteuid() \
-                        or stat.S_IMODE(st.st_mode) & 0o077:
+                        or stat.S_IMODE(st.st_mode) & 0o777 != 0o700:
                     raise PolicyError(
                         "runtime_dir must be a private (0700) euid-owned dir")
             return self._runtime_dir
@@ -510,6 +530,14 @@ class RdpAdapter:
         self._tls.teardown = teardown or not kill_on_cancel
         try:
             proc = self._runner(argv, stdin_bytes, timeout)
+        except OSError as e:
+            # Spawn failure (binary deleted / not executable / ENOENT
+            # interpreter): BINARY_UNREADABLE, so a connect failing
+            # this way does not count toward the three-failure lease
+            # revoke (review). from None: argv may carry typed text.
+            raise AdapterError(
+                f"cannot spawn binary for {argv[1]}: {e.strerror or e}",
+                reason="BINARY_UNREADABLE") from None
         except subprocess.TimeoutExpired:
             # from None: the chained exception carries argv, which for
             # type-unicode is the typed text.

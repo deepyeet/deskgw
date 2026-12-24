@@ -329,11 +329,14 @@ class LrApi:
 
     def _host(self, method, path, body):
         """Leased host responses carry lease + Server-Timing headers
-        (U2). Lease snapshot via leases.get: reading it must not reset
-        the idle timer. Timing stages are recorded by HostService on
-        this thread; total is measured here."""
-        lease = self.gw.leases.get("host") \
-            if self.host is not None and self.host.enabled else None
+        (U2). The lease snapshot is taken AFTER dispatch (review):
+        a batch that revoked the lease (OUTCOME_UNKNOWN, connect
+        failures, expiry mid-op) must not answer with the dead
+        lease's remaining/mode/id -- the helper records X-Lease-Id
+        as the opened lease. Snapshot via leases.get: reading it
+        must not reset the idle timer. Timing stages are recorded
+        by HostService on this thread; total is measured here, and
+        Server-Timing is sent even when dispatch ended the lease."""
         if self.host is not None:
             self.host.begin_timing()
         started = time.monotonic()
@@ -345,16 +348,8 @@ class LrApi:
                 else {"lock": 0.0, "capture": 0.0, "decode": 0.0,
                       "encode": 0.0, "audit": 0.0, "captures": 0}
             total_ms = (time.monotonic() - started) * 1000.0
-        if lease is not None:
-            headers = dict(headers)
-            clock = self.host.clock if self.host is not None else self.clock
-            headers["X-Lease-Remaining"] = str(max(
-                0, int(lease["expires"] - clock())))
-            headers["X-Lease-Mode"] = str(lease.get("mode") or "")
-            # Lets the helper track a pre-opened session once per lease
-            # (U3 review 1) without an extra status request per look.
-            # The bearer holder already sees lease_id in host-status.
-            headers["X-Lease-Id"] = str(lease.get("lease_id") or "")
+        headers = dict(headers)
+        if self.host is not None:
             headers["Server-Timing"] = (
                 f"lock;dur={timing['lock']:.1f}, "
                 f"capture;dur={timing['capture']:.1f}, "
@@ -363,6 +358,17 @@ class LrApi:
                 f"audit;dur={timing['audit']:.1f}, "
                 f"total;dur={total_ms:.1f}, "
                 f'captures;desc="{timing["captures"]}"')
+        lease = self.gw.leases.get("host") \
+            if self.host is not None and self.host.enabled else None
+        if lease is not None:
+            clock = self.host.clock if self.host is not None else self.clock
+            headers["X-Lease-Remaining"] = str(max(
+                0, int(lease["expires"] - clock())))
+            headers["X-Lease-Mode"] = str(lease.get("mode") or "")
+            # Lets the helper track a pre-opened session once per lease
+            # (U3 review 1) without an extra status request per look.
+            # The bearer holder already sees lease_id in host-status.
+            headers["X-Lease-Id"] = str(lease.get("lease_id") or "")
         return code, ctype, data, headers
 
     def _host_dispatch(self, method, path, body):

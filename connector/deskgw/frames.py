@@ -107,6 +107,16 @@ class FrameStore:
         with self._lock:
             self._frame = None
 
+    def evict(self, frame):
+        """Drop `frame` if it is the stored one (identity): a frame
+        that failed to decode must not be served again on its number
+        -- the next caller captures fresh instead."""
+        with self._lock:
+            if self._frame is frame:
+                self._frame = None
+                return True
+            return False
+
     def store(self, frame):
         with self._lock:
             self._frame = frame

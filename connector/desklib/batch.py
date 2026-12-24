@@ -14,7 +14,7 @@ def validate_batch(doc,require_base_shot=False):
     ops=doc.get("ops")
     if not isinstance(ops,list) or not (1<=len(ops)<=20): raise PolicyError("ops 1..20")
     for op in ops:
-        if not isinstance(op,dict) or op.get("op") not in OPS: raise PolicyError("bad op")
+        if not isinstance(op,dict) or not isinstance(op.get("op"),str) or op.get("op") not in OPS: raise PolicyError("bad op")
         for k in ("x","y","x2","y2","dx","dy","timeout_ms","quiet_ms","count"):
             if k in op and (isinstance(op[k],bool) or not isinstance(op[k],int)
                             or not (-10000<=op[k]<=60000)):
@@ -105,7 +105,8 @@ def validate_host_batch(doc,width,height):
         raise PolicyError("ops 1..20")
     for index,op in enumerate(ops):
         try:
-            if not isinstance(op,dict) or op.get("op") not in HOST_OP_FIELDS:
+            if not isinstance(op,dict) or not isinstance(op.get("op"),str) \
+                    or op.get("op") not in HOST_OP_FIELDS:
                 raise PolicyError("bad op")
             kind=op["op"]
             if set(op)!=HOST_OP_FIELDS[kind]:

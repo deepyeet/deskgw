@@ -19,6 +19,7 @@ from deskgw.selfcheck import (REASON_CODES, read_version, reason_for_error,
 def real_cfg(d, **kw):
     binary = Path(d) / "ironrdp-agent"
     binary.write_bytes(b"fake-binary")
+    os.chmod(binary, 0o755)
     password = Path(d) / "host-rdp-password"
     password.write_text("not-a-real-password")
     os.chmod(password, 0o600)
@@ -113,9 +114,72 @@ class TestSelfcheck(unittest.TestCase):
             os.chmod(cfg.runtime_dir, 0o755)
             checks = by_name(run_selfcheck(cfg))
             self.assertEqual(checks["runtime_dir"]["reason"], "RUNTIME_DIR")
+            # Missing under a writable parent is OK: the adapter
+            # makedirs it 0700 at connect (review false not-ready).
             checks = by_name(run_selfcheck(
                 real_cfg(d, runtime_dir=os.path.join(d, "missing"))))
+            self.assertTrue(checks["runtime_dir"]["ok"], checks)
+            # Missing under an unwritable ancestor cannot be created.
+            checks = by_name(run_selfcheck(
+                real_cfg(d, runtime_dir="/proc/deskgw-missing")))
             self.assertEqual(checks["runtime_dir"]["reason"], "RUNTIME_DIR")
+            # 0500: no group/other bits, but the daemon cannot write
+            # its socket/overlay there (review false-ready).
+            os.chmod(cfg.runtime_dir, 0o500)
+            checks = by_name(run_selfcheck(cfg))
+            self.assertEqual(checks["runtime_dir"]["reason"], "RUNTIME_DIR")
+            os.chmod(cfg.runtime_dir, 0o700)
+
+    def test_binary_lstat_regular_size_exec(self):
+        # Review: selfcheck opened whatever the binary path pointed
+        # at -- FIFO hangs, symlink followed, non-exec/empty/huge
+        # passed if the pin matched.
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            cfg = real_cfg(d)
+            os.chmod(cfg.binary, 0o644)  # pin matches, not executable
+            checks = by_name(run_selfcheck(cfg))
+            self.assertEqual(checks["binary_pin"]["reason"],
+                             "BINARY_UNREADABLE")
+            os.chmod(cfg.binary, 0o755)
+            link = os.path.join(d, "bin-link")
+            os.symlink(cfg.binary, link)
+            checks = by_name(run_selfcheck(real_cfg(d, binary=link)))
+            self.assertEqual(checks["binary_pin"]["reason"],
+                             "BINARY_UNREADABLE")
+            fifo = os.path.join(d, "bin-fifo")
+            os.mkfifo(fifo)
+            checks = by_name(run_selfcheck(real_cfg(d, binary=fifo)))
+            self.assertEqual(checks["binary_pin"]["reason"],
+                             "BINARY_UNREADABLE")  # returns, never hangs
+            empty = Path(d) / "bin-empty"
+            empty.write_bytes(b"")
+            os.chmod(empty, 0o755)
+            checks = by_name(run_selfcheck(real_cfg(
+                d, binary=str(empty),
+                binary_sha256=hashlib.sha256(b"").hexdigest())))
+            self.assertEqual(checks["binary_pin"]["reason"],
+                             "BINARY_UNREADABLE")
+            huge = Path(d) / "bin-huge"
+            with open(huge, "wb") as f:
+                f.truncate((256 << 20) + 1)  # sparse, size checked first
+            os.chmod(huge, 0o755)
+            checks = by_name(run_selfcheck(real_cfg(d, binary=str(huge))))
+            self.assertEqual(checks["binary_pin"]["reason"],
+                             "BINARY_UNREADABLE")
+
+    def test_empty_and_oversize_password_file_not_ready(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            cfg = real_cfg(d)
+            Path(cfg.password_file).write_text("")
+            os.chmod(cfg.password_file, 0o600)
+            checks = by_name(run_selfcheck(cfg))
+            self.assertEqual(checks["password_file"]["reason"],
+                             "PASSWORD_FILE")
+            Path(cfg.password_file).write_text("x" * 4097)
+            os.chmod(cfg.password_file, 0o600)
+            checks = by_name(run_selfcheck(cfg))
+            self.assertEqual(checks["password_file"]["reason"],
+                             "PASSWORD_FILE")
 
     def test_pillow_hidden_fails_pillow_check_only(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
@@ -180,6 +244,32 @@ class TestSelfcheck(unittest.TestCase):
             self.assertEqual(checks["binary_pin"]["reason"],
                              "BINARY_PIN_MISMATCH")
             self.assertNotIn(d, out.getvalue())
+
+    def test_cli_selfcheck_always_json_on_config_failure(self):
+        # Review: missing/malformed config raised a traceback with
+        # no JSON on stdout.
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            bad_json = os.path.join(d, "bad.json")
+            Path(bad_json).write_text("{not json")
+            os.chmod(bad_json, 0o600)
+            not_object = os.path.join(d, "list.json")
+            Path(not_object).write_text("[1, 2]")
+            os.chmod(not_object, 0o600)
+            wide_mode = self._write_config(d, real_cfg(d))
+            os.chmod(wide_mode, 0o644)
+            fifo = os.path.join(d, "config-fifo")
+            os.mkfifo(fifo)
+            for path in (os.path.join(d, "missing.json"), bad_json,
+                         not_object, wide_mode, fifo, d):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    rc = deskgw_main(["selfcheck", "--config", path])
+                self.assertEqual(rc, 1, msg=path)
+                checks = json.loads(out.getvalue())  # JSON, no traceback
+                self.assertEqual(checks, [{"name": "config", "ok": False,
+                                           "reason": "UNKNOWN"}],
+                                 msg=path)
 
 
 if __name__ == "__main__":

@@ -933,6 +933,140 @@ class TestErrorsSelfcheckTimingsU2(unittest.TestCase):
         self.assertIn("Server-Timing", hdr)
 
 
+class TestU1U2ReviewFixes(unittest.TestCase):
+    """U1/U2 review findings 1-10: unhashable op, spawn reason,
+    IPv6 host, per-lease connect counter, post-dispatch lease
+    headers, corrupt post-shot never cached. (Selfcheck lstat /
+    false-ready / CLI JSON live in test_selfcheck.py.)"""
+
+    def _api(self, gw, svc):
+        return LrApi(gw, HASH, lambda op, body, grant: (200, {"ok": True}),
+                     rate_limiter=RateLimiter(rate=1000, burst=1000),
+                     host=svc)
+
+    def test_unhashable_op_is_bad_batch_zero_input_lease_kept(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc, mode="control")
+        shot = svc.screenshot()
+        before = list(adapters[0].calls)
+        for ops, index in ([{"op": []}], 0), ([{"op": {}}], 0), \
+                ([{"op": "move", "x": 1, "y": 1}, {"op": ["click"]}], 1):
+            with self.assertRaises(HostError) as cm:
+                svc.batch({"base_shot": shot.shot_id, "ops": ops})
+            self.assertEqual(cm.exception.code, "BAD_BATCH", msg=str(ops))
+            self.assertEqual(cm.exception.op_index, index, msg=str(ops))
+        inputs = [c for c in adapters[0].calls[len(before):]
+                  if c[0] in ("click", "type", "key", "move")]
+        self.assertEqual(inputs, [])
+        self.assertTrue(gw.leases.active("host"))
+
+    def test_ipv6_host_rejected_in_host_config(self):
+        base = {"enabled": True, "host": "fd7a:115c:a1e0::1",
+                "username": "owner", "cert_sha256": "a" * 64,
+                "binary": "/opt/deskgw/ironrdp-agent",
+                "binary_sha256": "b" * 64,
+                "password_file": "/var/lib/deskgw/host-rdp-password"}
+        with self.assertRaises(PolicyError):
+            HostConfig.from_dict(base)
+        with self.assertRaises(PolicyError):
+            HostConfig(**{**base, "host": "[fd7a:115c:a1e0::1]"}).validate()
+        # Tailnet IPv4 and FQDN still accepted.
+        HostConfig.from_dict({**base, "host": "100.68.1.2"})
+        HostConfig.from_dict({**base, "host": "juju-pc.tail123.ts.net"})
+
+    def test_connect_counter_is_per_lease_and_spawn_not_counted(self):
+        from desklib import AdapterError
+        gw, svc, adapters, _ = make()
+        orig_factory = svc._factory
+        error = [AdapterError("refused", reason="CONNECT_REJECTED")]
+
+        def factory(mode):
+            a = orig_factory(mode)
+
+            def connect():
+                raise error[0]
+            a.connect = connect
+            return a
+        svc._factory = factory
+        with contextlib.redirect_stderr(io.StringIO()):
+            gw.leases.arm("host", 30, mode="view")
+            for _ in range(2):  # two counted failures, lease kept
+                with self.assertRaises(HostError):
+                    svc.session_open()
+            self.assertTrue(gw.leases.active("host"))
+            gw.leases.revoke_host("test")
+            gw.leases.arm("host", 30, mode="view")  # new lease, fresh count
+            with self.assertRaises(HostError):
+                svc.session_open()
+            self.assertTrue(gw.leases.active("host"),
+                            "prior lease's failures revoked the new lease")
+            for _ in range(2):  # failures 2 and 3 in THIS lease revoke
+                with self.assertRaises(HostError):
+                    svc.session_open()
+            self.assertFalse(gw.leases.active("host"))
+            # Spawn OSError reason (BINARY_UNREADABLE) never counts.
+            error[0] = AdapterError("cannot spawn binary",
+                                    reason="BINARY_UNREADABLE")
+            gw.leases.arm("host", 30, mode="view")
+            for _ in range(3):
+                with self.assertRaises(HostError) as cm:
+                    svc.session_open()
+                self.assertEqual(cm.exception.reason, "BINARY_UNREADABLE")
+            self.assertTrue(gw.leases.active("host"))
+
+    def test_lease_headers_reflect_post_dispatch_lease(self):
+        gw, svc, adapters, _ = make()
+        api = self._api(gw, svc)
+        gw.leases.arm("host", 30, "edit", mode="control")
+        code, _, _, hdr = api.handle("POST", "/v1/host/session", AUTH,
+                                     b'{"action":"open"}')
+        self.assertEqual(code, 200)
+        self.assertIn("X-Lease-Id", hdr)
+        code, _, _, hdr = api.handle("POST", "/v1/host/screenshot",
+                                     AUTH, b"{}")
+        sid = hdr["X-Shot-Id"]
+        adapters[0].fail_input = True  # OUTCOME_UNKNOWN revokes mid-batch
+        doc = {"base_shot": sid, "ops": [{"op": "move", "x": 5, "y": 5}]}
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _, body, hdr = api.handle(
+                "POST", "/v1/host/batch", AUTH, json.dumps(doc).encode())
+        self.assertEqual(json.loads(body)["error"], "OUTCOME_UNKNOWN")
+        self.assertFalse(gw.leases.active("host"))
+        # The dead lease's headers must not ride the response; timing does.
+        for name in ("X-Lease-Remaining", "X-Lease-Mode", "X-Lease-Id"):
+            self.assertNotIn(name, hdr)
+        self.assertIn("Server-Timing", hdr)
+
+    def test_corrupt_post_shot_not_cached_lease_kept(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc, mode="control")
+        shot = svc.screenshot()
+        self.assertEqual(len(svc.cache), 1)
+        corrupt = png()[:40] + b"garbage-body" * 8  # valid IHDR, bad body
+        orig_screenshot = adapters[0].screenshot
+        adapters[0].screenshot = lambda: corrupt
+        out = svc.batch({"base_shot": shot.shot_id,
+                         "ops": [{"op": "move", "x": 5, "y": 5}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+        self.assertIsNone(out["shot_id"])  # corrupt post-shot dropped
+        self.assertEqual(len(svc.cache), 1)  # only the base; not cached
+        self.assertTrue(gw.leases.active("host"))
+        self.assertEqual(gw.sessions.get("host")["state"], "READY")
+        # Direct screenshot of the corrupt frame: FRAME_UNREADABLE,
+        # still nothing cached, and the frame store evicted it so a
+        # repaired daemon frame is captured fresh on the next look.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(HostError) as cm:
+                svc.screenshot()
+        self.assertEqual(cm.exception.code, "FRAME_UNREADABLE")
+        self.assertEqual(len(svc.cache), 1)
+        adapters[0].screenshot = orig_screenshot
+        adapters[0].frame_seq += 1
+        fresh = svc.screenshot()
+        self.assertTrue(fresh.shot_id.startswith("s_host_"))
+        self.assertTrue(gw.leases.active("host"))
+
+
 class TestCtlHost(unittest.TestCase):
     def test_ctl_arm_control_revoke_host(self):
         gw, svc, _, _ = make()
