@@ -51,6 +51,9 @@ class FakeGateway:
         self.fail_fetch = 0
         self.black = False
         self.conn_error_batch = False
+        self.conn_error_all = False
+        self.stale_then_new_lease_closed = False
+        self.omit_lease_header = False
 
     def _shot(self, region=None):
         self.counter += 1
@@ -65,6 +68,8 @@ class FakeGateway:
 
     def __call__(self, method, path, body=None, timeout=60):
         self.requests.append((method, path))
+        if self.conn_error_all:
+            raise TransportError("ConnectionResetError")
         body = body or {}
         if path == "/v1/session/status":
             return self._json(200, {"leases": {"leases": []}})
@@ -92,8 +97,11 @@ class FakeGateway:
             if self.state != "READY":
                 return self._json(409, {"error": "SESSION_NOT_READY"})
             sid, data = self._shot(body.get("region"))
-            return 200, {"x-shot-id": sid, "x-shot-sha256": "a" * 64,
-                         "x-session-epoch": str(self.epoch)}, data, 0.001
+            headers = {"x-shot-id": sid, "x-shot-sha256": "a" * 64,
+                       "x-session-epoch": str(self.epoch)}
+            if not self.omit_lease_header:
+                headers["x-lease-id"] = self.lease_id
+            return 200, headers, data, 0.001
         if path.startswith("/v1/host/screenshot/"):
             if self.fail_fetch:
                 self.fail_fetch -= 1
@@ -103,9 +111,10 @@ class FakeGateway:
                 return self._json(404, {"error": "SHOT_NOT_FOUND"})
             version, epoch = self.shots[sid]
             shade = 0 if self.black else 150 + (version % 8) * 10
-            return 200, {"x-shot-id": sid,
-                         "x-session-epoch": str(epoch)}, \
-                png_bytes(shade), 0.001
+            headers = {"x-shot-id": sid, "x-session-epoch": str(epoch)}
+            if not self.omit_lease_header:
+                headers["x-lease-id"] = self.lease_id
+            return 200, headers, png_bytes(shade), 0.001
         if path == "/v1/host/ack":
             self.shots.pop(body.get("shot_id"), None)
             return self._json(200, {"ok": True})
@@ -120,7 +129,13 @@ class FakeGateway:
                 return self._json(409, {"error": "SESSION_NOT_READY"})
             base = self.shots.get(body.get("base_shot"))
             if base != (self.version, self.epoch):
-                return self._json(409, {"error": "STALE_VIEW"})
+                if self.stale_then_new_lease_closed:
+                    # Race: lease ended, a new lease was armed, session
+                    # closed -- recovery must not auto-open it.
+                    self.lease_id = "lease2"
+                    self.state = "CLOSED"
+                code, _h, raw, dt = self._json(409, {"error": "STALE_VIEW"})
+                return code, {"x-lease-id": "lease1"}, raw, dt
             for op in body["ops"]:
                 if op["op"] == "click":
                     self.clicks.append((op["x"], op["y"]))
@@ -128,8 +143,12 @@ class FakeGateway:
                     self.typed.append(op["text"])
             self.version += 1
             sid, _data = self._shot()
-            return self._json(200, {"completed_ops": len(body["ops"]),
-                                    "error": None, "shot_id": sid})
+            code, _h, raw, dt = self._json(
+                200, {"completed_ops": len(body["ops"]),
+                      "error": None, "shot_id": sid})
+            headers = {} if self.omit_lease_header else \
+                {"x-lease-id": self.lease_id}
+            return code, headers, raw, dt
         if path == "/v1/lr/status":
             return self._json(200, {"ok": True, "catalog": "test"})
         if path == "/v1/lr/search":
@@ -470,6 +489,149 @@ class HelperTest(unittest.TestCase):
         region = self.helper.screenshot(region=[0, 0, 80, 50])
         self.assertEqual(region["attempts"], 1)
         self.assertTrue(region["black_frame"])
+
+
+class U3ReviewFixesTest(unittest.TestCase):
+    setUp = HelperTest.setUp
+    make_helper = HelperTest.make_helper
+    run_main = HelperTest.run_main
+    look = HelperTest.look
+    """Review findings 1-5: pre-open tracking, STALE recovery
+    auto_open=False, TransportError JSON everywhere, do-not-resend
+    payload, client validation parity."""
+
+    # 1: pre-open tracking
+    def test_preopened_session_counts_as_the_once_open(self):
+        self.gw.state = "READY"      # opened by owner/another helper
+        self.gw.epoch = 1
+        self.look()
+        self.assertEqual(self.gw.opens, 0)  # we never opened it
+        self.assertEqual(self.helper.state.load()["opened_lease"], "lease1")
+        self.gw.state = "CLOSED"     # later close (idle/owner)
+        with self.assertRaises(HelperError) as cm:
+            self.helper.screenshot()
+        self.assertEqual(cm.exception.error, "NEEDS_OPEN")
+        self.assertEqual(self.gw.opens, 0)  # no silent re-open
+
+    def test_preopen_new_lease_after_old_lease_recorded(self):
+        self.look()                  # auto-open lease1, recorded
+        self.helper.close()
+        self.gw.lease_id = "lease2"
+        self.gw.state = "READY"      # pre-opened under the new lease
+        self.gw.epoch += 1
+        self.look()
+        self.assertEqual(self.helper.state.load()["opened_lease"], "lease2")
+        self.gw.state = "CLOSED"
+        with self.assertRaises(HelperError) as cm:
+            self.helper.screenshot()
+        self.assertEqual(cm.exception.error, "NEEDS_OPEN")
+        self.assertEqual(self.gw.opens, 1)  # only the first auto-open
+
+    def test_preopen_tracking_fallback_without_lease_header(self):
+        self.gw.omit_lease_header = True   # older gateway
+        self.gw.state = "READY"
+        self.gw.epoch = 1
+        self.look()                  # one status fetch learns the lease
+        self.assertEqual(self.helper.state.load()["opened_lease"], "lease1")
+        self.gw.state = "CLOSED"
+        with self.assertRaises(HelperError) as cm:
+            self.helper.screenshot()
+        self.assertEqual(cm.exception.error, "NEEDS_OPEN")
+
+    def test_host_status_ready_records_preopen(self):
+        self.gw.state = "READY"
+        self.gw.epoch = 1
+        self.helper.host_status()
+        self.assertEqual(self.helper.state.load()["opened_lease"], "lease1")
+
+    # 2: STALE recovery never auto-opens
+    def test_stale_recovery_does_not_auto_open_new_lease(self):
+        self.look()
+        self.gw.version += 1
+        self.gw.stale_then_new_lease_closed = True
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(10, 10)
+        self.assertEqual(cm.exception.error, "STALE_VIEW")
+        self.assertEqual(cm.exception.extra["recovery_error"],
+                         "SESSION_NOT_READY")
+        self.assertEqual(self.gw.opens, 1)  # recovery opened nothing
+        self.assertEqual(self.gw.clicks, [])
+
+    # 3: TransportError JSON everywhere
+    def test_transport_error_is_json_on_every_command(self):
+        self.gw.conn_error_all = True
+        for argv in (["status"], ["host-status"], ["open"], ["close"],
+                     ["screenshot"], ["ack", "s_host_" + "0" * 32],
+                     ["lr", "status"], ["bench"]):
+            code, doc = self.run_main(argv)  # must not raise/traceback
+            self.assertEqual(code, 1, argv)
+            self.assertEqual(doc["error"], "CONNECTION_ERROR", argv)
+        with self.assertRaises(HelperError) as cm:
+            self.helper.status()
+        self.assertEqual(cm.exception.error, "CONNECTION_ERROR")
+
+    # 4: do-not-resend payload
+    def test_do_not_resend_payloads(self):
+        self.look()
+        self.gw.version += 1
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(1, 1)
+        self.assertTrue(cm.exception.extra["do_not_resend"])
+        self.assertFalse(cm.exception.extra["input_delivered"])
+        # Connection error on a batch.
+        self.gw.conn_error_batch = True
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(1, 1)
+        self.assertTrue(cm.exception.extra["do_not_resend"])
+        self.assertTrue(cm.exception.extra["outcome_unknown"])
+        self.gw.conn_error_batch = False
+        # Post-shot fetch failure: input was delivered.
+        self.look()
+        self.gw.fail_fetch = 1
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(1, 1)
+        self.assertEqual(cm.exception.error, "POST_SHOT_FETCH_FAILED")
+        self.assertTrue(cm.exception.extra["do_not_resend"])
+
+    # 5: client validation parity
+    def test_validation_parity_refused_locally_zero_requests(self):
+        self.look()
+        before = len(self.gw.requests)
+        bad = [
+            [{"op": "click", "x": 1600, "y": 1}],      # x == width
+            [{"op": "click", "x": -1, "y": 1}],
+            [{"op": "click", "x": 1, "y": 1000}],      # y == height
+            [{"op": "drag", "x": 1, "y": 1, "x2": 1600, "y2": 1}],
+            [{"op": "scroll", "x": 1, "y": 1, "dx": 101}],
+            [{"op": "scroll", "x": 1, "y": 1, "dy": -101}],
+            [{"op": "wait_change", "timeout_ms": 0}],
+            [{"op": "wait_change", "timeout_ms": 30001}],
+            [{"op": "wait_stable", "quiet_ms": 0, "timeout_ms": 5000}],
+            [{"op": "wait_stable", "quiet_ms": 6000, "timeout_ms": 5000}],
+            [{"op": "key", "chord": "ctrl+alt+shift+a+b"}],  # 5 parts
+            [{"op": "key", "chord": "ctrl+"}],
+            [{"op": "key", "chord": 123}],
+            [{"op": "click", "x": 1, "y": 1, "count": True}],
+            [{"op": "type", "text": "ok\x85"}],       # C1 control
+        ]
+        for ops in bad:
+            with self.assertRaises(HelperError, msg=str(ops)):
+                self.helper.batch(ops)
+        self.assertEqual(len(self.gw.requests), before)
+        self.assertEqual(self.gw.clicks, [])
+
+    def test_validation_parity_boundaries_accepted(self):
+        ops = deskgw.normalize_ops([
+            {"op": "click", "x": 1599, "y": 999, "count": 2},
+            {"op": "scroll", "x": 0, "y": 0, "dx": -100, "dy": 100},
+            {"op": "wait_change", "timeout_ms": 30000},
+            {"op": "wait_stable", "quiet_ms": 30000, "timeout_ms": 30000},
+            {"op": "key", "chord": "ctrl+alt+shift+a"}])
+        self.assertEqual(len(ops), 5)
+        with self.assertRaises(HelperError):
+            deskgw.parse_region("1500,900,200,200")  # past 1600x1000
+        self.assertEqual(deskgw.parse_region("1200,900,400,100"),
+                         [1200, 900, 400, 100])
 
 
 class InstallTest(unittest.TestCase):

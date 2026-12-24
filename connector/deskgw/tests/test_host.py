@@ -861,6 +861,9 @@ class TestErrorsSelfcheckTimingsU2(unittest.TestCase):
                                         b'{"action":"open"}')
         self.assertEqual(code, 200)
         self.assertEqual(hdr["X-Lease-Mode"], "control")
+        # U3 review 1: helper pre-open tracking without a status call.
+        self.assertEqual(hdr["X-Lease-Id"],
+                         gw.leases.get("host")["lease_id"])
         self.assertGreater(int(hdr["X-Lease-Remaining"]), 0)
         for stage in ("lock", "capture", "decode", "encode", "audit",
                       "total"):

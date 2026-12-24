@@ -52,18 +52,34 @@ that compared now with now and silently disabled the stale check.
   `DESKGW_SESSION` values, or one agent's look becomes the other's base.
 - No remembered shot: input commands fail `NO_BASE` and send nothing. Take a
   `screenshot` first. `--base-shot ID` overrides explicitly.
-- `STALE_VIEW`: nothing was clicked. The helper takes a new shot, stores it
-  as the base, returns its path with the error, exit 1. Re-plan from that
-  image; never blindly resend.
+- `STALE_VIEW`: nothing was clicked (`"input_delivered": false`). The
+  helper takes a new shot, stores it as the base, returns its path with
+  the error, exit 1. Recovery never auto-opens: if the session closed
+  meanwhile, the payload carries `recovery_error` instead of silently
+  re-opening. Re-plan from that image; never blindly resend.
+- **Do not resend.** `STALE_VIEW`, a batch `CONNECTION_ERROR`
+  (`outcome_unknown`), a batch result error (partial/refused/unknown),
+  and post-shot failures (`POST_SHOT_FETCH_FAILED`/`POST_SHOT_BLACK`,
+  input was delivered) all carry `"do_not_resend": true`. Replaying the
+  same ops could re-deliver input that already ran. Look at a fresh
+  shot and re-plan; a corrected batch is a new batch, not a resend.
 - Region shots and black frames never become the base. A failed post-shot
   fetch clears the base (the screen may have changed unseen).
-- Automatic session open happens once per lease. After a later close,
+- Automatic session open happens once per lease. A session already open
+  when first observed (pre-opened by the owner or another helper) counts:
+  the helper records its lease from the `X-Lease-Id` response header (one
+  status fetch as fallback on an older gateway). After a later close,
   `screenshot` returns `NEEDS_OPEN` — the owner may be back at the PC, and
   opening takes their console. Run explicit `open` only when that is
   intended. Input commands never auto-open.
 - `BUSY`/`429` are retried up to 3 times with backoff (refused before any
   input). A connection error on a batch is never retried: outcome unknown,
-  base cleared, look before acting.
+  base cleared, look before acting. Connection errors on every command
+  print one JSON object (`CONNECTION_ERROR`), never a traceback.
+- Client validation mirrors the gateway bounds: coords within
+  1600x1000, scroll `dx`/`dy` -100..100, wait timeouts 1..30000ms
+  (`quiet_ms <= timeout_ms`), chords 1..4 allowlisted keys. A typo is
+  refused locally before any request.
 - A trace (`<session>.trace.jsonl` beside the state) records command name,
   elapsed time, error code and request count only — never typed text,
   coordinates or images. `stats` prints p50/p95 per command from it.

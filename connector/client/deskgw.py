@@ -9,10 +9,19 @@ gateway stale-view check. With no remembered shot, input commands fail with
 NO_BASE and send nothing. On STALE_VIEW a new shot is taken, stored as the
 next base, and returned with the error; the batch is never resent.
 
-Automatic session open happens once per lease_id. After a later close the
-helper returns NEEDS_OPEN (the owner may be back at the PC); an explicit
-`open` command re-opens. BUSY/429 are retried (refused before any input);
-a connection error on a batch is never retried and clears the base.
+Automatic session open happens once per lease_id. A session that was
+already open when first observed (pre-opened by the owner or another
+helper) counts too: its lease_id is recorded from the X-Lease-Id header
+on the screenshot/batch response. After a later close the helper returns
+NEEDS_OPEN (the owner may be back at the PC); an explicit `open` command
+re-opens. STALE_VIEW recovery never auto-opens. BUSY/429 are retried
+(refused before any input); a connection error on a batch is never
+retried and clears the base.
+
+Do not resend: STALE_VIEW, CONNECTION_ERROR on a batch, a batch result
+error, and post-shot failures all carry "do_not_resend": true in the JSON
+payload. The batch may have run (or, for STALE_VIEW, the screen changed);
+re-plan from a fresh shot instead of replaying the same ops.
 
 Commands:
   status | host-status       lease/session status (JSON)
@@ -45,6 +54,10 @@ JPEG_MAGIC = b"\xff\xd8"
 # Errors after which the remembered base can no longer be trusted.
 CLEAR_BASE_ERRORS = {"OUTCOME_UNKNOWN", "SESSION_LOST", "STOPPED",
                      "LEASE_REQUIRED", "KILLED", "HOST_DISABLED"}
+# Gateway desktop geometry (HostConfig default; CONNECTOR.md). Client
+# validation mirrors validate_host_batch bounds so a typo is refused
+# locally with the same limits the gateway would apply (U3 review 5).
+DESKTOP_W, DESKTOP_H = 1600, 1000
 
 
 class HelperError(Exception):
@@ -265,7 +278,8 @@ def parse_region(text):
     except (ValueError, AttributeError):
         raise HelperError("BAD_REGION", detail="bad --region x,y,w,h") \
             from None
-    if len(r) != 4 or r[0] < 0 or r[1] < 0 or r[2] <= 0 or r[3] <= 0:
+    if len(r) != 4 or r[0] < 0 or r[1] < 0 or r[2] <= 0 or r[3] <= 0 \
+            or r[0] + r[2] > DESKTOP_W or r[1] + r[3] > DESKTOP_H:
         raise HelperError("BAD_REGION", detail="bad --region x,y,w,h")
     return r
 
@@ -319,9 +333,13 @@ def save_image(data, out=None, magic=PNG_MAGIC, prefix="deskgw-host-",
     return path
 
 
-def normalize_ops(ops):
+def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
     """Client-side validation so a typo is caught before the gateway
-    (which also refuses the whole batch up front as BAD_BATCH, U1)."""
+    (which also refuses the whole batch up front as BAD_BATCH, U1).
+    Bounds mirror validate_host_batch exactly (U3 review 5): coords in
+    [0,width) x [0,height), scroll dx/dy in -100..100, wait timeouts
+    1..30000 with quiet_ms <= timeout_ms, click count int 1..2, chord
+    1..4 allowlisted parts (aliases normalized first)."""
     if not isinstance(ops, list) or not (1 <= len(ops) <= 20):
         raise HelperError("BAD_OPS", detail="ops must be a JSON list of 1..20")
     out = []
@@ -330,10 +348,14 @@ def normalize_ops(ops):
             raise HelperError("BAD_OPS", detail=f"bad op: {op!r}")
         op = dict(op)
         kind = op["op"]
+        if not isinstance(kind, str):
+            raise HelperError("BAD_OPS", detail="bad op kind")
         if kind == "click":
             op.setdefault("button", "left")
             op.setdefault("count", 1)
             if op["button"] not in ("left", "right", "middle") \
+                    or isinstance(op["count"], bool) \
+                    or not isinstance(op["count"], int) \
                     or op["count"] not in (1, 2):
                 raise HelperError("BAD_OPS", detail="bad click button/count")
         elif kind == "scroll":
@@ -353,17 +375,22 @@ def normalize_ops(ops):
                        "pageup", "pagedown", "up", "down", "left",
                        "right"} | {chr(c) for c in range(97, 123)} \
                 | {str(d) for d in range(10)}
-            parts = [alias.get(x, x)
-                     for x in str(op.get("chord", "")).lower().split("+")]
+            chord = op.get("chord")
+            if not isinstance(chord, str) or not chord:
+                raise HelperError("BAD_CHORD", detail="bad chord")
+            parts = [alias.get(x, x) for x in chord.lower().split("+")]
             if set(parts) == {"ctrl", "alt", "delete"}:
                 raise HelperError("BAD_CHORD",
                                   detail="ctrl+alt+delete refused")
-            if not parts or len(set(parts)) != len(parts) \
+            # Gateway parity: 1..4 parts, no empty/duplicate/unknown.
+            # Detail never echoes the chord (gateway messages don't).
+            if not 1 <= len(parts) <= 4 \
+                    or len(set(parts)) != len(parts) \
                     or any(x not in allowed for x in parts):
                 raise HelperError(
                     "BAD_CHORD",
-                    detail=f"bad chord {op.get('chord')!r}: allowed keys "
-                           f"{sorted(allowed)} (esc not escape)")
+                    detail=f"bad chord: allowed keys {sorted(allowed)} "
+                           f"(esc not escape), at most 4 keys")
             op["chord"] = "+".join(parts)
         elif kind == "type":
             text = op.get("text")
@@ -371,7 +398,8 @@ def normalize_ops(ops):
                 raise HelperError("BAD_OPS", detail="bad type text")
             bad = [c for c in text
                    if (ord(c) < 0x20 and c not in "\n\r\t")
-                   or ord(c) == 0x7f or 0xd800 <= ord(c) <= 0xdfff]
+                   or 0x7f <= ord(c) <= 0x9f
+                   or 0xd800 <= ord(c) <= 0xdfff]
             if bad:
                 raise HelperError(
                     "BAD_TYPE_TEXT",
@@ -394,6 +422,23 @@ def normalize_ops(ops):
             if k in op and (isinstance(op[k], bool)
                             or not isinstance(op[k], int)):
                 raise HelperError("BAD_OPS", detail=f"bad {k}")
+        # Range parity with validate_host_batch (U3 review 5).
+        for k, hi in (("x", width), ("x2", width),
+                      ("y", height), ("y2", height)):
+            if k in op and not 0 <= op[k] < hi:
+                raise HelperError("BAD_OPS",
+                                  detail=f"{k} out of range 0..{hi - 1}")
+        for k in ("dx", "dy"):
+            if k in op and not -100 <= op[k] <= 100:
+                raise HelperError("BAD_OPS",
+                                  detail=f"{k} out of range -100..100")
+        for k in ("timeout_ms", "quiet_ms"):
+            if k in op and not 1 <= op[k] <= 30000:
+                raise HelperError("BAD_OPS",
+                                  detail=f"{k} out of range 1..30000")
+        if kind == "wait_stable" and op["quiet_ms"] > op["timeout_ms"]:
+            raise HelperError("BAD_OPS",
+                              detail="quiet_ms must be <= timeout_ms")
         out.append(op)
     return out
 
@@ -416,8 +461,16 @@ class Helper:
         delay = 0.25
         for attempt in range(4):
             self.requests += 1
-            status, headers, raw, dt = self.transport(
-                method, path, body, timeout)
+            try:
+                status, headers, raw, dt = self.transport(
+                    method, path, body, timeout)
+            except TransportError as e:
+                # JSON everywhere (U3 review 3): no command may die with
+                # a raw TransportError traceback. Batch callers upgrade
+                # this to outcome_unknown + do_not_resend.
+                raise HelperError(
+                    "CONNECTION_ERROR",
+                    detail=f"connection error ({e})") from None
             error = _err_doc(raw).get("error") if status != 200 else None
             if attempt < 3 and (status == 429
                                 or error in ("BUSY", "RATE_LIMITED")):
@@ -444,7 +497,16 @@ class Helper:
 
     def host_status(self):
         doc, dt = self._json_or_die("GET", "/v1/host/status")
+        # Observing a READY session counts as this lease's open
+        # (pre-open tracking, U3 review 1).
+        if doc.get("state") == "READY" \
+                and isinstance(doc.get("lease"), dict):
+            self._record_opened_lease(doc["lease"].get("lease_id"))
         return {"http": 200, "elapsed_s": round(dt, 3), **_slim(doc)}
+
+    def _record_opened_lease(self, lease_id):
+        if lease_id and self.state.load().get("opened_lease") != lease_id:
+            self.state.update(opened_lease=lease_id)
 
     def open(self):
         doc, dt = self._json_or_die("POST", "/v1/host/session",
@@ -480,9 +542,10 @@ class Helper:
         if lease_id and state.get("opened_lease") == lease_id:
             raise HelperError(
                 "NEEDS_OPEN",
-                detail="session was already auto-opened once for this "
-                       "lease and later closed; run explicit `open` if "
-                       "the owner is not at the PC")
+                detail="session was already opened once for this lease "
+                       "(auto-opened or observed pre-open) and later "
+                       "closed; run explicit `open` if the owner is "
+                       "not at the PC")
         opened, _dt = self._json_or_die("POST", "/v1/host/session",
                                         {"action": "open"})
         self.state.update(opened_lease=opened.get("lease_id") or lease_id)
@@ -540,19 +603,39 @@ class Helper:
                               detail="gateway screenshot missing X-Shot-Id")
         path = save_image(raw, out)
         black = is_black_frame(raw)
+        # Pre-open tracking (U3 review 1): a successful shot proves the
+        # session was open under this lease, whoever opened it. Record
+        # it so a later close yields NEEDS_OPEN, not a silent re-open
+        # taking the owner's console. X-Lease-Id costs no extra request;
+        # an older gateway without it gets one status fetch as fallback.
+        fields = {}
+        lease_id = headers.get("x-lease-id") or None
+        if lease_id is None:
+            try:
+                _st, sdoc, _sdt = self.call_json("GET", "/v1/host/status")
+                if _st == 200 and sdoc.get("state") == "READY" \
+                        and isinstance(sdoc.get("lease"), dict):
+                    lease_id = sdoc["lease"].get("lease_id")
+            except HelperError:
+                lease_id = None  # shot already saved; tracking is best
+                # effort only against a pre-header gateway
+        if lease_id:
+            fields["opened_lease"] = lease_id
         base_stored = False
         if region is None and store_base:
             if black:
                 # Only a full-size, non-black shot the agent saw may become
                 # the base; a black frame also invalidates any older base.
-                self.state.clear_base()
+                fields.update(shot_id=None, epoch=None, image_path=None)
             else:
                 epoch = headers.get("x-session-epoch")
-                self.state.update(
+                fields.update(
                     shot_id=shot_id,
                     epoch=int(epoch) if str(epoch).isdigit() else epoch,
                     image_path=path)
                 base_stored = True
+        if fields:
+            self.state.update(**fields)
         return {"shot_id": shot_id, "path": path, "bytes": len(raw),
                 "sha256": headers.get("x-shot-sha256"),
                 "epoch": headers.get("x-session-epoch"), "region": region,
@@ -584,38 +667,54 @@ class Helper:
         wait_s = sum(op.get("timeout_ms", 0) for op in ops
                      if op["op"] in ("wait_change", "wait_stable")) / 1000.0
         try:
-            status, doc, dt = self.call_json(
+            status, bheaders, raw, dt = self.call(
                 "POST", "/v1/host/batch", {"base_shot": base, "ops": ops},
                 timeout=60 + wait_s)
-        except TransportError as e:
-            # Never retried: the batch may have run. Base is untrusted now.
+            doc = _err_doc(raw)
+        except HelperError as e:
+            if e.error != "CONNECTION_ERROR":
+                raise
+            # Never retried, never resent: the batch may have run.
+            # Base is untrusted now (U3 reviews 3+4).
             self.state.clear_base()
-            raise HelperError("CONNECTION_ERROR", outcome_unknown=True,
-                              detail=f"batch outcome unknown ({e}); "
-                                     "base cleared, look before acting") \
-                from None
+            raise HelperError(
+                "CONNECTION_ERROR", outcome_unknown=True,
+                do_not_resend=True,
+                detail="batch outcome unknown; do not resend, base "
+                       "cleared, look before acting") from None
         if status != 200:
             error = doc.get("error", "GATEWAY_ERROR")
             if error == "STALE_VIEW":
                 # Re-plan at once: fresh shot becomes the new base, the
                 # batch is NOT resent (zero input was delivered).
+                # Recovery never auto-opens (U3 review 2): if the
+                # session closed meanwhile, surface that instead of
+                # silently taking the console again.
+                self._record_opened_lease(bheaders.get("x-lease-id"))
                 self.state.clear_base()
+                stale = {"do_not_resend": True, "input_delivered": False,
+                         "detail": "nothing was sent; re-plan from the "
+                                   "new shot, do not resend the batch"}
                 try:
-                    info = self.screenshot()
+                    info = self.screenshot(auto_open=False)
                 except HelperError as rec:
                     raise HelperError("STALE_VIEW", http=status,
-                                      recovery_error=rec.error) from None
+                                      recovery_error=rec.error,
+                                      **stale) from None
                 raise HelperError("STALE_VIEW", http=status,
                                   shot_id=info["shot_id"], path=info["path"],
                                   bytes=info["bytes"], epoch=info["epoch"],
                                   dimensions=info["dimensions"],
-                                  base_stored=info["base_stored"])
+                                  base_stored=info["base_stored"], **stale)
             if error in CLEAR_BASE_ERRORS:
                 self.state.clear_base()
             raise HelperError(error, http=status)
         if not isinstance(doc, dict):
             self.state.clear_base()
             raise HelperError("NON_JSON_BATCH", http=status)
+        # A completed batch proves the session was open under this
+        # lease (pre-open tracking for explicit-base callers too).
+        self._record_opened_lease(bheaders.get("x-lease-id"))
         result = {**doc, "base_shot": base,
                   "batch_elapsed_s": round(dt, 3)}
         shot_id = doc.get("shot_id")
@@ -627,14 +726,17 @@ class Helper:
             try:
                 s2, _h, raw, dt2 = self.call(
                     "GET", f"/v1/host/screenshot/{sid}")
-            except TransportError:
-                s2, raw, dt2 = 0, b"", 0.0
+            except HelperError as e:
+                if e.error != "CONNECTION_ERROR":
+                    raise
+                s2, _h, raw, dt2 = 0, {}, b"", 0.0
             result["fetch_elapsed_s"] = round(dt2, 3)
             if s2 == 200 and raw.startswith(PNG_MAGIC) \
                     and is_black_frame(raw):
                 self.state.clear_base()
                 result.update(path=save_image(raw, out), bytes=len(raw),
-                              base_stored=False,
+                              base_stored=False, do_not_resend=True,
+                              detail="input was delivered; do not resend",
                               total_elapsed_s=round(
                                   time.monotonic() - t0, 3))
                 raise HelperError(
@@ -659,12 +761,17 @@ class Helper:
                 result["fetch_http"] = s2
                 result["fetch_error"] = _err_doc(raw).get("error") \
                     if s2 else "CONNECTION_ERROR"
+                result["do_not_resend"] = True
+                result["detail"] = "input was delivered; do not resend"
                 result["total_elapsed_s"] = round(time.monotonic() - t0, 3)
                 raise HelperError("POST_SHOT_FETCH_FAILED",
                                   **{k: v for k, v in result.items()
                                      if k != "error"})
         result["total_elapsed_s"] = round(time.monotonic() - t0, 3)
         if doc.get("error"):
+            # Partial/refused/unknown outcome: replaying the whole
+            # batch could re-deliver completed ops (U3 review 4).
+            result.setdefault("do_not_resend", True)
             raise HelperError(doc["error"],
                               **{k: v for k, v in result.items()
                                  if k != "error"})
@@ -906,11 +1013,22 @@ def _dispatch(helper, a):
     if a.cmd == "stats":
         return helper.stats()
     if a.cmd == "lr":
-        args = {"status": (), "search": (a.query,), "preview": (a.id,),
-                "plan": (a.id, a.settings),
-                "develop-plan": (a.id, a.settings),
-                "apply": (a.plan_id,), "restore": (a.receipt_id,),
-                "export": tuple(a.ids)}[a.lr_cmd]
+        # Lazy: argparse only sets the chosen subparser's fields, so
+        # building every tuple up front AttributeErrors (lr status).
+        if a.lr_cmd == "status":
+            args = ()
+        elif a.lr_cmd == "search":
+            args = (a.query,)
+        elif a.lr_cmd == "preview":
+            args = (a.id,)
+        elif a.lr_cmd in ("plan", "develop-plan"):
+            args = (a.id, a.settings)
+        elif a.lr_cmd == "apply":
+            args = (a.plan_id,)
+        elif a.lr_cmd == "restore":
+            args = (a.receipt_id,)
+        else:
+            args = tuple(a.ids)
         return helper.lr(a.lr_cmd, args)
     raise HelperError("BAD_CMD", detail=str(a.cmd))
 
@@ -928,6 +1046,12 @@ def main(argv=None, helper=None):
     except HelperError as e:
         error = e.error
         print(json.dumps(e.payload()))
+        return 1
+    except TransportError as e:
+        # Backstop (U3 review 3): every command prints one JSON object.
+        error = "CONNECTION_ERROR"
+        print(json.dumps({"error": error,
+                          "detail": f"connection error ({e})"}))
         return 1
     except (OSError, ValueError) as e:
         error = "LOCAL_ERROR"

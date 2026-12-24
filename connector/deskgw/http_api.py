@@ -351,6 +351,10 @@ class LrApi:
             headers["X-Lease-Remaining"] = str(max(
                 0, int(lease["expires"] - clock())))
             headers["X-Lease-Mode"] = str(lease.get("mode") or "")
+            # Lets the helper track a pre-opened session once per lease
+            # (U3 review 1) without an extra status request per look.
+            # The bearer holder already sees lease_id in host-status.
+            headers["X-Lease-Id"] = str(lease.get("lease_id") or "")
             headers["Server-Timing"] = (
                 f"lock;dur={timing['lock']:.1f}, "
                 f"capture;dur={timing['capture']:.1f}, "
