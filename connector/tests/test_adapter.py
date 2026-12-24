@@ -217,6 +217,66 @@ class SentAndValidationU1Tests(unittest.TestCase):
                 check_type_text(text)
 
 
+
+class ReasonU2Tests(unittest.TestCase):
+    """U2: AdapterError.reason set where raised; message may carry
+    detail, reason is the fixed code HTTP may show."""
+    def _runner_adapter(self, fail_sub=None, rc=1, out=b""):
+        class P:
+            def __init__(self,rc,out=b"",err=b""):
+                self.returncode=rc; self.stdout=out; self.stderr=err
+        def runner(argv,stdin,timeout):
+            if fail_sub and argv[1]==fail_sub:
+                return P(rc,err=b"daemon text for SECRETUSER")
+            if argv[1]=="status":
+                return P(0,out=b"state: Connected\nframe: 3\ncredentials loaded: true\n")
+            return P(0,out=out)
+        return RdpAdapter(Path("/bin/x"),cfg(profile="vm"),runner=runner)
+    def test_binary_and_password_reasons(self):
+        with tempfile.TemporaryDirectory() as td:
+            b=Path(td)/"bin"; b.write_bytes(b"fake")
+            with self.assertRaises(PolicyError) as cm:
+                RdpAdapter(b,cfg(),binary_sha256="b"*64)
+            self.assertEqual(cm.exception.reason,"BINARY_PIN_MISMATCH")
+            with self.assertRaises(AdapterError) as cm:
+                RdpAdapter(Path(td)/"missing",cfg(),binary_sha256="b"*64)
+            self.assertEqual(cm.exception.reason,"BINARY_UNREADABLE")
+            pw=Path(td)/"pw"; pw.write_text("x"); os.chmod(pw,0o644)
+            a=RdpAdapter(Path("/bin/x"),cfg(password_file=pw,profile="vm"),
+                         runner=lambda *a: None,runtime_dir=td)
+            with self.assertRaises(PolicyError) as cm:
+                a._read_password()
+            self.assertEqual(cm.exception.reason,"PASSWORD_FILE")
+    def test_cli_failure_reasons_by_subcommand(self):
+        import subprocess as sp
+        for sub,want in (("cert","CERT_TRUST"),("connect","CONNECT_REJECTED"),
+                         ("screenshot","CLI_ERROR")):
+            a=self._runner_adapter(fail_sub=sub)
+            with self.assertRaises(AdapterError,msg=sub) as cm:
+                a._run(a._build_argv(sub,*(
+                    ("trust",a._cfg.endpoint,a._cfg.fingerprint) if sub=="cert"
+                    else a._connect_args() if sub=="connect"
+                    else (a._generated_path("shot","png"),))))
+            self.assertEqual(cm.exception.reason,want,msg=sub)
+        # daemon start
+        a=self._runner_adapter(fail_sub="daemon")
+        overlay=a._generated_path("overlay","rdp")
+        with self.assertRaises(AdapterError) as cm:
+            a._run(a._build_argv("daemon","start","--overlay",overlay))
+        self.assertEqual(cm.exception.reason,"DAEMON_START")
+        # timeout: connect counts as CONNECT_TIMEOUT, others CLI_ERROR
+        def timeout_runner(argv,stdin,timeout):
+            raise sp.TimeoutExpired(argv,timeout)
+        a=RdpAdapter(Path("/bin/x"),cfg(profile="vm"),runner=timeout_runner)
+        with self.assertRaises(AdapterError) as cm:
+            a._run(a._connect_argv())
+        self.assertEqual(cm.exception.reason,"CONNECT_TIMEOUT")
+        with self.assertRaises(AdapterError) as cm:
+            a.move(1,1)
+        self.assertEqual(cm.exception.reason,"CLI_ERROR")
+        self.assertTrue(a.sent)
+
+
 class FakeIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); td=Path(self.tmp.name)

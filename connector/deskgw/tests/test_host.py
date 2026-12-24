@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import io
 import json
@@ -100,7 +101,13 @@ class FakeAdapter:
         return True
 
 
-def make(clock=None, audit=None, **cfgkw):
+def passing_selfcheck(cfg):
+    return [{"name": name, "ok": True, "reason": None}
+            for name in ("desklib", "pillow", "binary_pin",
+                         "password_file", "runtime_dir")]
+
+
+def make(clock=None, audit=None, selfcheck_fn=None, **cfgkw):
     clock = clock or Clock()
     cfg = HostConfig(enabled=True, host="juju-pc.tail123.ts.net",
                      username="owner", cert_sha256="a" * 64,
@@ -120,8 +127,11 @@ def make(clock=None, audit=None, **cfgkw):
 
     def advancing_sleep(seconds):
         clock.t += seconds
+    # Fake cfg paths do not exist on disk, so the real self-check would
+    # fail; tests inject a passing one unless they test selfcheck itself.
     svc = HostService(gw, cfg, adapter_factory=factory, clock=clock,
-                      sleep=advancing_sleep)
+                      sleep=advancing_sleep,
+                      selfcheck_fn=selfcheck_fn or passing_selfcheck)
     return gw, svc, adapters, clock
 
 
@@ -682,6 +692,203 @@ class TestHttpOwner(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse(gw.leases.active("host"))
         self.assertIn(("disconnect",), adapters[0].calls)
+
+
+
+class TestErrorsSelfcheckTimingsU2(unittest.TestCase):
+    """U2: reason codes over HTTP (adapter text only to stderr/ctl),
+    counted connect failures, self-check arm gate, version/health,
+    lease + Server-Timing headers, status does not extend idle."""
+
+    def _api(self, gw, svc):
+        return LrApi(gw, HASH, lambda op, body, grant: (200, {"ok": True}),
+                     rate_limiter=RateLimiter(rate=1000, burst=1000),
+                     host=svc)
+
+    def _failing_factory(self, svc, make_error):
+        orig_factory = svc._factory
+
+        def factory(mode):
+            a = orig_factory(mode)
+
+            def connect():
+                raise make_error()
+            a.connect = connect
+            return a
+        svc._factory = factory
+
+    def test_each_reason_reaches_http_without_adapter_text(self):
+        from desklib import AdapterError, REASON_CODES
+        for reason in sorted(REASON_CODES):
+            gw, svc, adapters, _ = make()
+            api = self._api(gw, svc)
+            gw.leases.arm("host", 30, mode="view")
+            self._failing_factory(svc, lambda r=reason: AdapterError(
+                "boom for SECRETUSER at secrethost.example", reason=r))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code, _, body, hdr = api.handle(
+                    "POST", "/v1/host/session", AUTH, b'{"action":"open"}')
+            out = json.loads(body)
+            self.assertEqual(code, 502, msg=reason)
+            self.assertEqual(out, {"error": "CONNECT_FAILED",
+                                   "reason": reason}, msg=reason)
+            self.assertNotIn("SECRETUSER", body.decode())
+            self.assertNotIn("secrethost", body.decode())
+            self.assertIn("SECRETUSER", err.getvalue())  # stderr only
+            # ... and deskgwctl status only.
+            ctl = CtlServer(gw, "/tmp/unused-ctl.sock", [os.getuid()])
+            status = ctl.dispatch({"cmd": "status"})["status"]
+            self.assertIn("SECRETUSER",
+                          status["host"]["last_error"]["detail"])
+            self.assertEqual(status["host"]["last_error"]["reason"], reason)
+            # HTTP status never carries the detail.
+            code, _, body, _ = api.handle("GET", "/v1/host/status", AUTH)
+            self.assertNotIn("SECRETUSER", body.decode())
+            self.assertNotIn("last_error", body.decode())
+            self.assertTrue(gw.leases.active("host"), msg=reason)
+
+    def test_import_errors_map_to_reason(self):
+        for name, want in (("desklib", "DESKLIB_MISSING"),
+                           ("PIL", "PILLOW_MISSING")):
+            gw, svc, adapters, _ = make()
+            api = self._api(gw, svc)
+            gw.leases.arm("host", 30, mode="view")
+
+            def make_error(n=name):
+                e = ImportError(f"No module named {n}")
+                e.name = n
+                return e
+            self._failing_factory(svc, make_error)
+            with contextlib.redirect_stderr(io.StringIO()):
+                code, _, body, _ = api.handle(
+                    "POST", "/v1/host/session", AUTH, b'{"action":"open"}')
+            self.assertEqual(json.loads(body)["reason"], want)
+
+    def test_three_pin_mismatch_keep_lease_three_rejected_revoke(self):
+        from desklib import AdapterError
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            audit = os.path.join(d, "audit.jsonl")
+            gw, svc, adapters, _ = make(audit=audit)
+            gw.leases.arm("host", 30, mode="view")
+            self._failing_factory(svc, lambda: AdapterError(
+                "pin", reason="BINARY_PIN_MISMATCH"))
+            with contextlib.redirect_stderr(io.StringIO()):
+                for _ in range(3):
+                    with self.assertRaises(HostError) as cm:
+                        svc.session_open()
+                    self.assertEqual(cm.exception.reason,
+                                     "BINARY_PIN_MISMATCH")
+            self.assertTrue(gw.leases.active("host"))  # not counted
+            recs = [json.loads(l) for l in open(audit)]
+            closes = [r["data"]["why"] for r in recs
+                      if r["event"] == "session_close"]
+            self.assertEqual(closes, ["connect_failed:BINARY_PIN_MISMATCH"] * 3)
+            self._failing_factory(svc, lambda: AdapterError(
+                "refused", reason="CONNECT_REJECTED"))
+            with contextlib.redirect_stderr(io.StringIO()):
+                for _ in range(3):
+                    with self.assertRaises(HostError):
+                        svc.session_open()
+            self.assertFalse(gw.leases.active("host"))  # counted, revoked
+
+    def test_pillow_hidden_arm_refused_lr_status_still_works(self):
+        from deskgw.selfcheck import run_selfcheck
+        from deskgw.tests.test_selfcheck import real_cfg
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            gw, svc, adapters, _ = make()
+            svc.cfg = real_cfg(d, width=W, height=H)
+            svc._selfcheck_fn = run_selfcheck
+            api = self._api(gw, svc)
+            ctl = CtlServer(gw, "/tmp/unused-ctl.sock", [os.getuid()])
+            import unittest.mock as mock
+            with mock.patch.dict(sys.modules, {"PIL": None}):
+                with self.assertRaises(PolicyError) as cm:
+                    ctl.dispatch({"cmd": "arm", "scope": "host",
+                                  "minutes": 15, "reason": "edit",
+                                  "mode": "control"})
+                self.assertIn("pillow (PILLOW_MISSING)", str(cm.exception))
+                self.assertFalse(gw.leases.active("host"))
+                # Health names it too; Lightroom status still answers.
+                self.assertFalse(svc.health["ok"])
+                code, _, body, _ = api.handle("POST", "/v1/lr/status",
+                                              AUTH, b"{}")
+                self.assertEqual(code, 200)
+                code, _, body, _ = api.handle("GET", "/v1/host/status",
+                                              AUTH)
+                health = json.loads(body)["health"]
+                self.assertFalse(health["ok"])
+                self.assertIn({"name": "pillow", "ok": False,
+                               "reason": "PILLOW_MISSING"},
+                              health["checks"])
+            # Pillow back: arm succeeds (fresh self-check each arm).
+            r = ctl.dispatch({"cmd": "arm", "scope": "host", "minutes": 15,
+                              "reason": "edit", "mode": "control"})
+            self.assertTrue(r["ok"], r)
+
+    def test_status_version_health_and_idle_not_extended(self):
+        gw, svc, adapters, clock = make()
+        api = self._api(gw, svc)
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            release = os.path.join(d, "RELEASE")
+            Path(release).write_text("abc1234\n")
+            svc._release_file = release
+            code, _, body, hdr = api.handle("GET", "/v1/host/status", AUTH)
+            out = json.loads(body)
+            self.assertEqual(out["version"], "abc1234")
+            self.assertTrue(out["health"]["ok"])
+            self.assertNotIn("X-Lease-Remaining", hdr)  # unleased
+            gw.leases.arm("host", 30, mode="view")
+            clock.t += 500
+            for _ in range(5):  # repeated status must not touch idle
+                code, _, body, hdr = api.handle("GET", "/v1/host/status",
+                                                AUTH)
+                out = json.loads(body)
+                self.assertEqual(out["lease"]["seconds_remaining"], 1300)
+                self.assertEqual(hdr["X-Lease-Remaining"], "1300")
+                self.assertEqual(hdr["X-Lease-Mode"], "view")
+                self.assertIn("total;dur=", hdr["Server-Timing"])
+            clock.t += 101  # 601s idle since arm, despite status calls
+            code, _, body, _ = api.handle("GET", "/v1/host/status", AUTH)
+            self.assertIsNone(json.loads(body)["lease"])
+            self.assertFalse(gw.leases.active("host"))
+
+    def test_leased_responses_carry_timing_headers(self):
+        gw, svc, adapters, _ = make()
+        api = self._api(gw, svc)
+        gw.leases.arm("host", 30, "edit", mode="control")
+        code, _, body, hdr = api.handle("POST", "/v1/host/session", AUTH,
+                                        b'{"action":"open"}')
+        self.assertEqual(code, 200)
+        self.assertEqual(hdr["X-Lease-Mode"], "control")
+        self.assertGreater(int(hdr["X-Lease-Remaining"]), 0)
+        for stage in ("lock", "capture", "decode", "encode", "audit",
+                      "total"):
+            self.assertIn(f"{stage};dur=", hdr["Server-Timing"])
+        code, ctype, body, hdr = api.handle("POST", "/v1/host/screenshot",
+                                            AUTH, b"{}")
+        self.assertEqual((code, ctype), (200, "image/png"))
+        self.assertIn('captures;desc="1"', hdr["Server-Timing"])
+        sid = hdr["X-Shot-Id"]
+        code, _, body, hdr = api.handle(
+            "POST", "/v1/host/screenshot", AUTH,
+            json.dumps({"region": [0, 0, 40, 30]}).encode())
+        self.assertIn('captures;desc="1"', hdr["Server-Timing"])
+        doc = {"base_shot": sid, "ops": [{"op": "move", "x": 5, "y": 5}]}
+        code, _, body, hdr = api.handle("POST", "/v1/host/batch", AUTH,
+                                        json.dumps(doc).encode())
+        self.assertEqual(json.loads(body)["completed_ops"], 1)
+        # Stale-check capture + post-shot capture.
+        self.assertIn('captures;desc="2"', hdr["Server-Timing"])
+        self.assertEqual(hdr["X-Lease-Mode"], "control")
+        # Leased error responses carry them too, with {error, reason}.
+        doc = {"base_shot": sid, "ops": [{"op": "key", "chord": "foo"}]}
+        code, _, body, hdr = api.handle("POST", "/v1/host/batch", AUTH,
+                                        json.dumps(doc).encode())
+        out = json.loads(body)
+        self.assertEqual((code, out["error"], out["reason"]),
+                         (400, "BAD_BATCH", "UNKNOWN"))
+        self.assertIn("Server-Timing", hdr)
 
 
 class TestCtlHost(unittest.TestCase):

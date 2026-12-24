@@ -1,5 +1,6 @@
 """deskgw daemon entry: HTTP lr API + ctl socket. Config from provision.py.
 Usage: python3 -m deskgw --config /var/lib/deskgw/config.json
+       python3 -m deskgw selfcheck --config /var/lib/deskgw/config.json
        python3 -m deskgw provision --state-dir /var/lib/deskgw
 Bind default loopback; expose via tailscale serve (https) to client."""
 import argparse
@@ -14,6 +15,7 @@ from .ed25519 import Ed25519Signer
 from .host import HostConfig, HostService, OwnerAuth
 from .http_api import LrApi, RelayClient, make_server
 from .provision import merge_host_rdp, provision
+from .selfcheck import run_selfcheck
 
 
 def _load_config(path):
@@ -33,6 +35,9 @@ def main(argv=None):
                     help="read client bearer from stdin (vault); never argv")
     pv.add_argument("--relay-url", required=True,
                     help="http://<host>.<tailnet>.ts.net:58790 or tailnet IP")
+    sc = sub.add_parser("selfcheck",
+                        help="host self-check: JSON list, exit 1 on failure")
+    sc.add_argument("--config", default="/var/lib/deskgw/config.json")
     hc = sub.add_parser("host-config",
                         help="merge host_rdp block from stdin JSON into config")
     hc.add_argument("--config", default="/var/lib/deskgw/config.json")
@@ -47,6 +52,19 @@ def main(argv=None):
         print("Pairing code for host installer:")
         print(out["pairing_code"])
         return 0
+    if args.cmd == "selfcheck":
+        cfg = _load_config(args.config)
+        try:
+            host_cfg = HostConfig.from_dict(cfg.get("host_rdp"))
+        except PolicyError as e:
+            print(f"deskgw selfcheck: host config refused: {e}",
+                  file=sys.stderr)
+            print(json.dumps([{"name": "host_config", "ok": False,
+                               "reason": "UNKNOWN"}]))
+            return 1
+        checks = run_selfcheck(host_cfg)
+        print(json.dumps(checks))
+        return 0 if all(c["ok"] for c in checks) else 1
     if args.cmd == "host-config":
         doc = json.load(sys.stdin)
         if not isinstance(doc, dict) or set(doc) - {"host_rdp", "owner_token_sha256"}:
@@ -76,12 +94,20 @@ def main(argv=None):
     owner = None
     if host_cfg.enabled:
         host_svc = HostService(gw, host_cfg)
+        # Startup self-check (U2): failures go to stderr and health in
+        # host-status; the gateway still starts so Lightroom stays up.
+        # Arming host is what refuses.
+        for check in host_svc.run_selfcheck():
+            if not check["ok"]:
+                print(f"deskgw selfcheck failed: {check['name']} "
+                      f"({check['reason']})", file=sys.stderr, flush=True)
         # Restart never resurrects a lease (in-memory); disconnect any
         # orphaned daemon before accepting requests (best effort).
         try:
             host_cfg.adapter_factory()("view").disconnect()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"deskgw orphan daemon disconnect failed: {e}",
+                  file=sys.stderr, flush=True)
         if cfg.get("owner_token_sha256"):
             try:
                 owner = OwnerAuth(cfg["owner_token_sha256"])

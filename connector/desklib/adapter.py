@@ -106,7 +106,18 @@ _STATE_MAP = {"connected": "ready", "connecting": "connecting",
               "nosession": "closed", "disconnected": "closed",
               "failed": "failed"}
 
-class AdapterError(Exception): pass
+REASON_CODES = frozenset({
+    "BINARY_PIN_MISMATCH", "BINARY_UNREADABLE", "PASSWORD_FILE",
+    "DAEMON_START", "CERT_TRUST", "CONNECT_REJECTED", "CONNECT_TIMEOUT",
+    "CLI_ERROR", "DESKLIB_MISSING", "PILLOW_MISSING", "UNKNOWN"})
+
+class AdapterError(Exception):
+    """reason (U2) is the only part safe to show over HTTP: a fixed code
+    naming where the failure happened. The message may carry host,
+    username, paths or daemon text and goes only to stderr/ctl status."""
+    def __init__(self, message="", reason="UNKNOWN"):
+        super().__init__(message)
+        self.reason = reason if reason in REASON_CODES else "UNKNOWN"
 class AdapterTimeout(AdapterError):
     """Op timed out: outcome unknown, caller must not retry blindly."""
 class PolicyError(AdapterError):
@@ -176,14 +187,14 @@ class TargetConfig:
         if self.domain and not _DOMAIN_RE.match(self.domain):
             raise PolicyError("bad domain")
         if not _FINGERPRINT_RE.match(self.cert_fingerprint or ""):
-            raise PolicyError("cert fingerprint must be pinned sha256 hex")
+            raise PolicyError("cert fingerprint must be pinned sha256 hex", reason="CERT_TRUST")
         if not (320 <= self.width <= 7680 and 240 <= self.height <= 4320):
             raise PolicyError("bad desktop size")
         p = Path(self.password_file)
         if not p.is_absolute():
-            raise PolicyError("password_file must be absolute path")
+            raise PolicyError("password_file must be absolute path", reason="PASSWORD_FILE")
         if ":" in str(p) or any(ord(c) < 32 for c in str(p)):
-            raise PolicyError("password_file must not contain colon/control")
+            raise PolicyError("password_file must not contain colon/control", reason="PASSWORD_FILE")
         if self.profile not in ("host", "vm"):
             raise PolicyError("bad profile")
         if not isinstance(self.allow_type, bool):
@@ -231,23 +242,34 @@ def _check_coord(name, value, limit):
         raise PolicyError(f"{name} out of range")
     return value
 
+def _cli_failure_reason(argv):
+    """Reason code for a nonzero CLI exit, by subcommand (U2)."""
+    sub = argv[1] if len(argv) > 1 else ""
+    if sub == "daemon" and len(argv) > 2 and argv[2] == "start":
+        return "DAEMON_START"
+    if sub == "cert":
+        return "CERT_TRUST"
+    if sub == "connect":
+        return "CONNECT_REJECTED"
+    return "CLI_ERROR"
+
 class RdpAdapter:
     def __init__(self, binary, config, timeout_s=30.0, runner=None,
                  binary_sha256=None, allow_fake_env=False, runtime_dir=None):
         binary = Path(binary)
         if not binary.is_absolute():
-            raise PolicyError("binary must be absolute path")
+            raise PolicyError("binary must be absolute path", reason="BINARY_UNREADABLE")
         if binary_sha256 is not None:
             if not _SHA256_RE.match(binary_sha256):
-                raise PolicyError("binary_sha256 must be sha256 hex")
+                raise PolicyError("binary_sha256 must be sha256 hex", reason="BINARY_PIN_MISMATCH")
             h = hashlib.sha256()
             try:
                 with open(binary, "rb") as f:
                     for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
             except OSError as e:
-                raise AdapterError(f"cannot read binary for pin check: {e}")
+                raise AdapterError(f"cannot read binary for pin check: {e}", reason="BINARY_UNREADABLE")
             if h.hexdigest() != binary_sha256.lower():
-                raise PolicyError("binary sha256 pin mismatch")
+                raise PolicyError("binary sha256 pin mismatch", reason="BINARY_PIN_MISMATCH")
         self._binary = str(binary); self._cfg = config; self._timeout = timeout_s
         self._allow_fake_env = bool(allow_fake_env)
         self._runner = runner or self._default_runner
@@ -491,7 +513,7 @@ class RdpAdapter:
         except subprocess.TimeoutExpired:
             # from None: the chained exception carries argv, which for
             # type-unicode is the typed text.
-            raise AdapterTimeout(f"{argv[1]} timed out") from None
+            raise AdapterTimeout(f"{argv[1]} timed out", reason="CONNECT_TIMEOUT" if argv[1] == "connect" else "CLI_ERROR") from None
         finally:
             self._tls.teardown = False
         if proc.returncode != 0:
@@ -501,7 +523,9 @@ class RdpAdapter:
             if argv[1] not in ("type-unicode", "daemon"):
                 detail = (proc.stderr or b"").decode("utf-8", "replace").strip()
                 detail = ": " + detail[:200] if detail else ""
-            raise AdapterError(f"{argv[1]} failed rc={proc.returncode}{detail}")
+            raise AdapterError(
+                f"{argv[1]} failed rc={proc.returncode}{detail}",
+                reason=_cli_failure_reason(argv))
         return proc.stdout
 
     def _run_quiet(self, argv, teardown=False):
@@ -537,29 +561,29 @@ class RdpAdapter:
         the overlay writer only; never logged or put in argv/errors."""
         p = self._cfg.password_file
         try: st = os.lstat(p)
-        except OSError as e: raise AdapterError(f"password_file unreadable: {e}")
+        except OSError as e: raise AdapterError(f"password_file unreadable: {e}", reason="PASSWORD_FILE")
         if stat.S_ISLNK(st.st_mode):
-            raise PolicyError("password_file must not be a symlink")
+            raise PolicyError("password_file must not be a symlink", reason="PASSWORD_FILE")
         if not stat.S_ISREG(st.st_mode):
-            raise PolicyError("password_file must be a regular file")
+            raise PolicyError("password_file must be a regular file", reason="PASSWORD_FILE")
         if stat.S_IMODE(st.st_mode) != 0o600:
-            raise PolicyError("password_file must be mode 0600")
+            raise PolicyError("password_file must be mode 0600", reason="PASSWORD_FILE")
         if st.st_uid != os.geteuid():
-            raise PolicyError("password_file must be owned by euid")
+            raise PolicyError("password_file must be owned by euid", reason="PASSWORD_FILE")
         try:
             raw = p.read_bytes()
         except OSError as e:
-            raise AdapterError(f"password_file unreadable: {e}")
+            raise AdapterError(f"password_file unreadable: {e}", reason="PASSWORD_FILE")
         if len(raw) > 4096:
-            raise PolicyError("password_file too large")
+            raise PolicyError("password_file too large", reason="PASSWORD_FILE")
         try:
             password = raw.decode("utf-8")
         except UnicodeDecodeError:
-            raise PolicyError("password_file must be utf-8 text") from None
+            raise PolicyError("password_file must be utf-8 text", reason="PASSWORD_FILE") from None
         if password.endswith("\r\n"): password = password[:-2]
         elif password.endswith("\n"): password = password[:-1]
         if not password or any(c in password for c in "\x00\r\n"):
-            raise PolicyError("password must be non-empty single line")
+            raise PolicyError("password must be non-empty single line", reason="PASSWORD_FILE")
         return password
 
     def _write_overlay(self, password):
@@ -576,7 +600,7 @@ class RdpAdapter:
         except OSError:
             try: os.unlink(path)
             except OSError: pass
-            raise AdapterError("overlay write failed") from None
+            raise AdapterError("overlay write failed", reason="DAEMON_START") from None
         return path
 
     # -- status ---------------------------------------------------------------
@@ -644,7 +668,7 @@ class RdpAdapter:
         try:
             report = self._status_report()
             if report.get("credentials loaded", "").lower() != "true":
-                raise AdapterError("daemon did not load overlay credentials")
+                raise AdapterError("daemon did not load overlay credentials", reason="DAEMON_START")
             self._run(self._connect_argv())
             self._poll_connected()
         except Exception:
@@ -669,11 +693,13 @@ class RdpAdapter:
             elif state in ("failed", "nosession", "disconnected"):
                 detail = report.get("detail", "")[:200]
                 raise AdapterError(
-                    f"connect {state}" + (f": {detail}" if detail else ""))
+                    f"connect {state}" + (f": {detail}" if detail else ""),
+                    reason="CONNECT_REJECTED")
             if time.monotonic() >= deadline:
                 raise AdapterTimeout(
                     f"connect not ready within {self._timeout}s "
-                    f"(state={state or 'unknown'})")
+                    f"(state={state or 'unknown'})",
+                    reason="CONNECT_TIMEOUT")
             time.sleep(0.25)
 
     def disconnect(self):
@@ -684,7 +710,7 @@ class RdpAdapter:
         self._cancelled.set()
         self._run_quiet(self._build_argv("disconnect"), teardown=True)
         if not self._daemon_stop_confirmed():
-            raise AdapterError("daemon stop not confirmed")
+            raise AdapterError("daemon stop not confirmed", reason="CLI_ERROR")
         if self._owned_runtime_dir:
             import shutil
             shutil.rmtree(self._owned_runtime_dir, ignore_errors=True)
@@ -700,20 +726,20 @@ class RdpAdapter:
             self._run(self._build_argv("screenshot", path))
             st = os.lstat(path)
             if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-                raise AdapterError("screenshot output is not a regular file")
+                raise AdapterError("screenshot output is not a regular file", reason="CLI_ERROR")
             if st.st_size > MAX_SCREENSHOT_BYTES:
-                raise AdapterError("screenshot too large")
+                raise AdapterError("screenshot too large", reason="CLI_ERROR")
             with open(path, "rb") as f:
                 data = f.read(MAX_SCREENSHOT_BYTES + 1)
         except OSError as e:
-            raise AdapterError(f"screenshot output unreadable: {e}")
+            raise AdapterError(f"screenshot output unreadable: {e}", reason="CLI_ERROR")
         finally:
             try: os.unlink(path)
             except OSError: pass
         if len(data) > MAX_SCREENSHOT_BYTES:
-            raise AdapterError("screenshot too large")
+            raise AdapterError("screenshot too large", reason="CLI_ERROR")
         if not data.startswith(b"\x89PNG"):
-            raise AdapterError("screenshot is not PNG")
+            raise AdapterError("screenshot is not PNG", reason="CLI_ERROR")
         return data
 
     # -- input ------------------------------------------------------------------
@@ -832,4 +858,4 @@ class RdpAdapter:
             if sep and key.strip().lower() == "frame":
                 m = re.match(r"\s*(\d+)", value)
                 if m: return int(m.group(1))
-        raise AdapterError("bad wait-frame output")
+        raise AdapterError("bad wait-frame output", reason="CLI_ERROR")

@@ -62,3 +62,23 @@ sudo -u deskgw /opt/deskgw/current/bin/deskgwctl revoke host
 ```
 Lease expiry/idle enforced by a 5s timer thread that tears the session
 down proactively. Tests: `python3 -m unittest discover -s deskgw/tests -v`.
+
+Refused input never revokes (U1): the whole batch is validated up front
+against the adapter's own chord/type rules (`BAD_BATCH` + gateway-written
+`detail` + `op_index`, zero input); a `PolicyError` before any input child
+spawned is `OP_REFUSED` and an undecodable frame in a wait is
+`FRAME_UNREADABLE`, both keeping session+lease. Anything that may have
+been delivered is still `OUTCOME_UNKNOWN` + revoke.
+Errors/self-check/timings (U2): HTTP host errors are `{error, reason}`
+with a fixed reason code (`BINARY_PIN_MISMATCH`, `PASSWORD_FILE`,
+`CONNECT_REJECTED`, ...); adapter text goes only to stderr and
+`deskgwctl status`. Only `CONNECT_REJECTED`/`CONNECT_TIMEOUT`/`UNKNOWN`
+count toward the three-failure revoke; audit `session_close.why` is
+`connect_failed:<REASON>`. `python3 -m deskgw selfcheck --config ...`
+prints a JSON check list (desklib, Pillow decode+JPEG encode, binary pin,
+password-file shape via lstat, runtime dir), exit 1 on failure; it also
+runs at startup (gateway still starts, Lightroom stays up) and arming
+host refuses naming the failed check. `/v1/host/status` adds `version`
+(from the release `RELEASE` file, else `unknown`) and `health`; leased
+host responses add `X-Lease-Remaining`, `X-Lease-Mode` and `Server-Timing`
+(lock/capture/decode/encode/audit/total + capture count).

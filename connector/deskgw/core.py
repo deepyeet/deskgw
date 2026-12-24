@@ -77,6 +77,7 @@ class AuditLog:
     def __init__(self, path, clock=time.time):
         self.path = path
         self.clock = clock
+        self.timing_hook = None  # U2: callable(seconds), host Server-Timing
         self._lock = threading.Lock()
         self._seq = 0
         self._prev = "0" * 64
@@ -95,6 +96,17 @@ class AuditLog:
         return self._seq
 
     def append(self, event, data=None):
+        started = time.monotonic()
+        try:
+            return self._append(event, data)
+        finally:
+            if self.timing_hook is not None:
+                try:
+                    self.timing_hook(time.monotonic() - started)
+                except Exception:
+                    pass
+
+    def _append(self, event, data=None):
         data = data or {}
         allowed = AUDIT_SCHEMA.get(event)
         if allowed is None:
@@ -568,6 +580,10 @@ class Gateway:
                 self.sessions.close(t, "kill")
 
     def status(self):
+        # Host detail (incl. last adapter error) is ctl-socket only;
+        # this status is never served over HTTP (U2).
         return {"leases": self.leases.status(), "sessions": self.sessions.status(),
                 "audit_head": self.audit.head, "audit_seq": self.audit.seq,
-                "host_enabled": self.host_enabled}
+                "host_enabled": self.host_enabled,
+                "host": self.host.ctl_status() if self.host is not None
+                        else {"enabled": False}}

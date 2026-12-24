@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .core import PolicyError
 from .host import HostError
+from .selfcheck import health_of, read_version
 
 READ_OPS = {"status", "search", "preview", "develop-plan"}
 WRITE_OPS = {"develop-apply", "restore", "export", "start-test"}
@@ -327,45 +328,89 @@ class LrApi:
         return code, "application/json", _canon(obj), {"Cache-Control": "no-store"}
 
     def _host(self, method, path, body):
+        """Leased host responses carry lease + Server-Timing headers
+        (U2). Lease snapshot via leases.get: reading it must not reset
+        the idle timer. Timing stages are recorded by HostService on
+        this thread; total is measured here."""
+        lease = self.gw.leases.get("host") \
+            if self.host is not None and self.host.enabled else None
+        if self.host is not None:
+            self.host.begin_timing()
+        started = time.monotonic()
+        try:
+            code, ctype, data, headers = self._host_dispatch(
+                method, path, body)
+        finally:
+            timing = self.host.end_timing() if self.host is not None \
+                else {"lock": 0.0, "capture": 0.0, "decode": 0.0,
+                      "encode": 0.0, "audit": 0.0, "captures": 0}
+            total_ms = (time.monotonic() - started) * 1000.0
+        if lease is not None:
+            headers = dict(headers)
+            clock = self.host.clock if self.host is not None else self.clock
+            headers["X-Lease-Remaining"] = str(max(
+                0, int(lease["expires"] - clock())))
+            headers["X-Lease-Mode"] = str(lease.get("mode") or "")
+            headers["Server-Timing"] = (
+                f"lock;dur={timing['lock']:.1f}, "
+                f"capture;dur={timing['capture']:.1f}, "
+                f"decode;dur={timing['decode']:.1f}, "
+                f"encode;dur={timing['encode']:.1f}, "
+                f"audit;dur={timing['audit']:.1f}, "
+                f"total;dur={total_ms:.1f}, "
+                f'captures;desc="{timing["captures"]}"')
+        return code, ctype, data, headers
+
+    def _host_dispatch(self, method, path, body):
         if self.host is None or not self.host.enabled:
             # Status still answers (bearer only) so the agent can tell
             # "host disabled" from "gateway down"; everything else refuses.
             if path == "/v1/host/status" and method == "GET":
-                return self._host_json(200, {"enabled": False, "state": "CLOSED",
-                                             "epoch": 0, "killed": self.gw.leases.killed,
-                                             "lease": None})
-            return self._host_json(403, {"error": "HOST_DISABLED"})
+                return self._host_json(200, {
+                    "enabled": False, "state": "CLOSED", "epoch": 0,
+                    "killed": self.gw.leases.killed,
+                    "version": self.host.version if self.host is not None
+                               else read_version(),
+                    "health": self.host.health if self.host is not None
+                              else health_of([{
+                                  "name": "host_config", "ok": False,
+                                  "reason": "HOST_DISABLED"}]),
+                    "lease": None})
+            return self._host_json(403, {"error": "HOST_DISABLED",
+                                         "reason": "UNKNOWN"})
         try:
             doc = json.loads(body) if body else {}
             if not isinstance(doc, dict):
                 raise ValueError
         except ValueError:
-            return self._host_json(400, {"error": "BAD_JSON"})
+            return self._host_json(400, {"error": "BAD_JSON", "reason": "UNKNOWN"})
         try:
             if path == "/v1/host/status" and method == "GET":
                 return self._host_json(200, self.host.status())
             if path == "/v1/host/session" and method == "POST":
                 if set(doc) != {"action"} or doc["action"] not in ("open", "close"):
-                    return self._host_json(400, {"error": "BAD_REQUEST"})
+                    return self._host_json(400, {"error": "BAD_REQUEST", "reason": "UNKNOWN"})
                 out = self.host.session_open() if doc["action"] == "open" \
                     else self.host.session_close()
                 return self._host_json(200, out)
             if path == "/v1/host/screenshot" and method == "POST":
                 if set(doc) - {"region"}:
-                    return self._host_json(400, {"error": "BAD_REQUEST"})
+                    return self._host_json(400, {"error": "BAD_REQUEST", "reason": "UNKNOWN"})
                 return self._shot_response(self.host.screenshot(doc.get("region")))
             m = re.fullmatch(r"/v1/host/screenshot/(s_host_[0-9a-f]{32})", path)
             if m and method == "GET":
                 return self._shot_response(self.host.get_shot(m.group(1)))
             if path == "/v1/host/ack" and method == "POST":
                 if set(doc) != {"shot_id"} or not isinstance(doc["shot_id"], str):
-                    return self._host_json(400, {"error": "BAD_REQUEST"})
+                    return self._host_json(400, {"error": "BAD_REQUEST", "reason": "UNKNOWN"})
                 return self._host_json(200, self.host.ack(doc["shot_id"]))
             if path == "/v1/host/batch" and method == "POST":
                 return self._host_json(200, self.host.batch(doc))
-            return self._host_json(404, {"error": "UNKNOWN_OP"})
+            return self._host_json(404, {"error": "UNKNOWN_OP", "reason": "UNKNOWN"})
         except HostError as e:
-            body = {"error": e.code}
+            # HTTP error body is {error, reason} (U2): reason is a fixed
+            # code; adapter text/host/username/path never appear here.
+            body = {"error": e.code, "reason": e.reason}
             # Detail only where it is gateway-written text (U1):
             # BAD_BATCH/BAD_REGION/STALE_VIEW. Never adapter text,
             # typed text, host names or paths. op_index names the
@@ -377,7 +422,8 @@ class LrApi:
                 body["op_index"] = e.op_index
             return self._host_json(e.status, body)
         except PolicyError:
-            return self._host_json(403, {"error": "POLICY_DENIED"})
+            return self._host_json(403, {"error": "POLICY_DENIED",
+                                         "reason": "UNKNOWN"})
 
     @staticmethod
     def _shot_response(shot):

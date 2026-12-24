@@ -15,16 +15,20 @@ cancel_current(). Default factory builds desklib.RdpAdapter from validated
 config (profile=host, NLA on, input_level none for view / full for control,
 binary sha256 pin mandatory, runtime dir = HOME/XDG_RUNTIME_DIR).
 """
+import contextlib
 import hashlib
 import ipaddress
 import re
 import secrets
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .core import PolicyError
+from .selfcheck import (COUNTED_CONNECT_REASONS, health_of, read_version,
+                        reason_for_error, run_selfcheck)
 
 MAX_SHOTS = 4
 MAX_CACHE_BYTES = 32 << 20
@@ -39,10 +43,14 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 class HostError(Exception):
     """HTTP-mappable host failure: (status, error_code)."""
 
-    def __init__(self, status, code, detail="", op_index=None):
+    def __init__(self, status, code, detail="", op_index=None,
+                 reason="UNKNOWN"):
         super().__init__(detail or code)
         self.status, self.code, self.detail = status, code, detail
         self.op_index = op_index
+        # U2: fixed reason code, the only failure detail HTTP may show.
+        # detail itself may carry adapter text: stderr/ctl only.
+        self.reason = reason
 
 
 def _tailnet_host(host):
@@ -348,10 +356,12 @@ class HostService:
     """One host session, one op at a time (BUSY), STOP never queues."""
 
     def __init__(self, gateway, config, adapter_factory=None, clock=time.time,
-                 sleep=time.sleep):
+                 sleep=time.sleep, selfcheck_fn=None, release_file=None):
         self.gw = gateway
         self.cfg = config
         self.clock, self.sleep = clock, sleep
+        self._selfcheck_fn = selfcheck_fn
+        self._release_file = release_file
         self._factory = adapter_factory or config.adapter_factory()
         self.cache = ScreenshotCache(ttl=config.shot_ttl_seconds, clock=clock)
         self._op_lock = threading.Lock()
@@ -367,8 +377,82 @@ class HostService:
         self._adapter = None
         self._connect_failures = 0
         self._view = None  # {lease_id, epoch, frames, started}
+        # U2: last adapter failure detail for stderr/deskgwctl status
+        # only (never HTTP); health from the startup self-check, which
+        # must not stop the gateway starting (Lightroom stays up).
+        self._last_error = None
+        self._tls = threading.local()
         gateway.host = self
         gateway.leases.on_lease_end(self._on_lease_end)
+        gateway.audit.timing_hook = lambda dur: self._record("audit", dur)
+        self._checks = self.run_selfcheck()
+
+    # -- self-check / health / errors / timings (U2) ---------------------
+    def run_selfcheck(self):
+        """Fresh self-check; updates health. Never raises: a broken
+        check is a failing health, not a dead gateway."""
+        try:
+            checks = self._selfcheck_fn(self.cfg) if self._selfcheck_fn \
+                else run_selfcheck(self.cfg)
+        except Exception as e:
+            checks = [{"name": "selfcheck", "ok": False,
+                       "reason": reason_for_error(e)}]
+        self._checks = checks
+        return checks
+
+    @property
+    def health(self):
+        return health_of(self._checks)
+
+    @property
+    def version(self):
+        return read_version(self._release_file)
+
+    def _note_error(self, code, reason, error):
+        """Adapter text goes only to stderr (journald) and deskgwctl
+        status (U2). HTTP gets the fixed reason code alone."""
+        detail = str(error)[:500]
+        self._last_error = {"code": code, "reason": reason,
+                            "detail": detail, "ts": int(self.clock())}
+        print(f"deskgw host {code} reason={reason}: {detail}",
+              file=sys.stderr, flush=True)
+
+    def ctl_status(self):
+        """Owner-local status (ctl socket): HTTP status plus the last
+        adapter error detail. Never served over HTTP."""
+        out = self.status()
+        out["last_error"] = dict(self._last_error) if self._last_error \
+            else None
+        return out
+
+    def begin_timing(self):
+        self._tls.timing = {"lock": 0.0, "capture": 0.0, "decode": 0.0,
+                            "encode": 0.0, "audit": 0.0, "captures": 0}
+
+    def end_timing(self):
+        timing = getattr(self._tls, "timing", None)
+        self._tls.timing = None
+        return timing or {"lock": 0.0, "capture": 0.0, "decode": 0.0,
+                          "encode": 0.0, "audit": 0.0, "captures": 0}
+
+    def _record(self, stage, seconds):
+        timing = getattr(self._tls, "timing", None)
+        if timing is not None and stage in timing:
+            timing[stage] += seconds * 1000.0
+
+    @contextlib.contextmanager
+    def _timed(self, stage):
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._record(stage, time.monotonic() - started)
+
+    def _acquire_op_lock(self):
+        started = time.monotonic()
+        acquired = self._op_lock.acquire(blocking=False)
+        self._record("lock", time.monotonic() - started)
+        return acquired
 
     # -- lifecycle ------------------------------------------------------
     @property
@@ -476,10 +560,13 @@ class HostService:
 
     # -- status / session -------------------------------------------------
     def status(self):
+        # leases.get, not require: reading lease time must not reset
+        # the idle timer (U2). Version/health carry codes only.
         lease = self.gw.leases.get("host")
         sess = self.gw.sessions.get("host")
         out = {"enabled": self.enabled, "state": sess["state"],
                "epoch": sess["epoch"], "killed": self.gw.leases.killed,
+               "version": self.version, "health": self.health,
                "lease": None}
         if lease is not None:
             out["lease"] = {"mode": lease.get("mode"),
@@ -497,7 +584,7 @@ class HostService:
         if sess["state"] == "READY" and self._adapter is not None:
             return {"state": "READY", "epoch": sess["epoch"],
                     "lease_id": lease["lease_id"], "mode": lease["mode"]}
-        if not self._op_lock.acquire(blocking=False):
+        if not self._acquire_op_lock():
             raise HostError(409, "BUSY")
         try:
             return self._open_locked(lease)
@@ -521,7 +608,9 @@ class HostService:
             # Audit failure opens nothing (M3); wrong state is a conflict.
             if self.gw.sessions.get("host")["state"] in ("READY", "CONNECTING"):
                 raise HostError(409, "SESSION_NOT_READY", str(e)) from None
-            raise HostError(502, "CONNECT_FAILED", type(e).__name__) from None
+            self._note_error("CONNECT_FAILED", "UNKNOWN", e)
+            raise HostError(502, "CONNECT_FAILED", type(e).__name__,
+                            reason="UNKNOWN") from None
         epoch = opened["epoch"]
         adapter = None
 
@@ -560,19 +649,29 @@ class HostService:
             probe = adapter.status()
             if not isinstance(probe, str) or probe.lower() not in (
                     "ready", "connected", "ok"):
-                raise HostError(502, "CONNECT_FAILED", f"status probe: {probe!r}")
+                raise HostError(502, "CONNECT_FAILED",
+                                f"status probe: {probe!r}",
+                                reason="CONNECT_REJECTED")
         except Exception as e:
             if stopped_now():
                 abort(adapter, "stopped_during_connect")
                 raise HostError(409, "STOPPED") from None
-            abort(adapter, "connect_failed")
-            self._connect_failures += 1
-            if self._connect_failures >= MAX_CONNECT_FAILURES:
-                self._connect_failures = 0
-                self.gw.leases.revoke_host("connect_failures")
+            reason = e.reason if isinstance(e, HostError) \
+                else reason_for_error(e)
+            abort(adapter, f"connect_failed:{reason}")
+            self._note_error("CONNECT_FAILED", reason, e)
+            # Only rejected/timeout/unknown count toward the revoke
+            # (U2): pin, password, daemon, cert and CLI faults are
+            # owner-fixable and keep the lease for a retry.
+            if reason in COUNTED_CONNECT_REASONS:
+                self._connect_failures += 1
+                if self._connect_failures >= MAX_CONNECT_FAILURES:
+                    self._connect_failures = 0
+                    self.gw.leases.revoke_host("connect_failures")
             if isinstance(e, HostError) and e.code == "CONNECT_FAILED":
                 raise
-            raise HostError(502, "CONNECT_FAILED", type(e).__name__) from None
+            raise HostError(502, "CONNECT_FAILED", type(e).__name__,
+                            reason=reason) from None
         # STOP/revoke may have landed while connect() was in flight and
         # disconnect() already ran against a not-yet-connected adapter:
         # revalidate before READY, disconnect on any mismatch (B1).
@@ -581,16 +680,19 @@ class HostService:
             raise HostError(409, "STOPPED")
         try:
             ready = self.gw.sessions.ready("host")
-        except Exception:
-            abort(adapter, "connect_failed")
+        except Exception as e:
+            abort(adapter, "connect_failed:UNKNOWN")
             if stopped_now():
                 raise HostError(409, "STOPPED") from None
-            raise HostError(502, "CONNECT_FAILED", "ready_failed") from None
+            self._note_error("CONNECT_FAILED", "UNKNOWN", e)
+            raise HostError(502, "CONNECT_FAILED", "ready_failed",
+                            reason="UNKNOWN") from None
         if stopped_now() or self._adapter is not adapter \
                 or self.gw.sessions.get("host")["state"] != "READY":
             abort(adapter, "stopped_during_connect")
             raise HostError(409, "STOPPED")
         self._connect_failures = 0
+        self._last_error = None
         return {"state": "READY", "epoch": ready["epoch"],
                 "lease_id": lease["lease_id"], "mode": lease["mode"]}
 
@@ -621,10 +723,16 @@ class HostService:
         return sess
 
     def _require_imaging(self):
-        from desklib.imaging import pillow_available
+        try:
+            from desklib.imaging import pillow_available
+        except ImportError as e:
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            "imaging import failed",
+                            reason=reason_for_error(e)) from None
         if not pillow_available():
             raise HostError(501, "IMAGING_UNAVAILABLE",
-                            "Pillow required for control/region/live view")
+                            "Pillow required for control/region/live view",
+                            reason="PILLOW_MISSING")
 
     def _capture(self, adapter=None, gen=None):
         """Fresh full frame from a bound adapter; adapter error -> LOST
@@ -633,28 +741,49 @@ class HostService:
         adapter = adapter if adapter is not None else self._adapter
         if adapter is None:
             raise HostError(409, "STOPPED")
+        started = time.monotonic()
         try:
             data = adapter.screenshot()
         except Exception as e:
             if gen is not None and self._stopped(gen):
                 raise HostError(409, "STOPPED") from None
+            reason = reason_for_error(e)
+            self._note_error("SESSION_LOST", reason, e)
             self._lost("screenshot_failed", gen=gen, adapter=adapter)
-            raise HostError(502, "SESSION_LOST", type(e).__name__) from None
-        from desklib.imaging import png_size
+            raise HostError(502, "SESSION_LOST", type(e).__name__,
+                            reason=reason) from None
+        finally:
+            self._record("capture", time.monotonic() - started)
+            timing = getattr(self._tls, "timing", None)
+            if timing is not None:
+                timing["captures"] += 1
+        try:
+            from desklib.imaging import png_size
+        except ImportError as e:
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            "imaging import failed",
+                            reason=reason_for_error(e)) from None
         try:
             w, h = png_size(data)
         except Exception:
             if gen is not None and self._stopped(gen):
                 raise HostError(409, "STOPPED") from None
+            self._note_error("SESSION_LOST", "CLI_ERROR",
+                             "frame is not PNG")
             self._lost("bad_frame", gen=gen, adapter=adapter)
-            raise HostError(502, "SESSION_LOST", "frame is not PNG") from None
+            raise HostError(502, "SESSION_LOST", "frame is not PNG",
+                            reason="CLI_ERROR") from None
         if (w, h) != (self.cfg.width, self.cfg.height):
             if gen is not None and self._stopped(gen):
                 raise HostError(409, "STOPPED") from None
+            self._note_error("SESSION_LOST", "CLI_ERROR",
+                             f"frame {w}x{h} != configured "
+                             f"{self.cfg.width}x{self.cfg.height}")
             self._lost("frame_size_mismatch", gen=gen, adapter=adapter)
             raise HostError(502, "SESSION_LOST",
                             f"frame {w}x{h} != configured "
-                            f"{self.cfg.width}x{self.cfg.height}")
+                            f"{self.cfg.width}x{self.cfg.height}",
+                            reason="CLI_ERROR")
         return data
 
     # -- screenshots ----------------------------------------------------------
@@ -662,7 +791,7 @@ class HostService:
         self._require_enabled()
         lease = self._require_lease("view")
         sess = self._require_ready()
-        if not self._op_lock.acquire(blocking=False):
+        if not self._acquire_op_lock():
             raise HostError(409, "BUSY")
         try:
             return self._screenshot_locked(lease, sess, region)
@@ -670,7 +799,13 @@ class HostService:
             self._op_lock.release()
 
     def _screenshot_locked(self, lease, sess, region):
-        from desklib.imaging import ImagingUnavailable, crop_png, validate_region
+        try:
+            from desklib.imaging import (ImagingUnavailable, crop_png,
+                                         validate_region)
+        except ImportError as e:
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            "imaging import failed",
+                            reason=reason_for_error(e)) from None
         if region is not None:
             try:
                 region = validate_region(region, self.cfg.width, self.cfg.height)
@@ -690,9 +825,11 @@ class HostService:
         w, h = self.cfg.width, self.cfg.height
         if region is not None:
             try:
-                data = crop_png(data, region)
-            except ImagingUnavailable:
-                raise HostError(501, "REGION_UNAVAILABLE") from None
+                with self._timed("encode"):  # crop decode+PNG encode
+                    data = crop_png(data, region)
+            except ImagingUnavailable as e:
+                raise HostError(501, "REGION_UNAVAILABLE",
+                                reason=reason_for_error(e)) from None
             w, h = region[2], region[3]
         if self._stopped(gen) or not self._lease_current(lease["lease_id"]):
             raise HostError(409, "STOPPED")
@@ -734,7 +871,12 @@ class HostService:
         self._require_enabled()
         lease = self._require_lease("control")
         sess = self._require_ready()
-        from desklib.batch import validate_host_batch
+        try:
+            from desklib.batch import validate_host_batch
+        except ImportError as e:
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            "desklib import failed",
+                            reason=reason_for_error(e)) from None
         try:
             validate_host_batch(doc, self.cfg.width, self.cfg.height)
         except Exception as e:
@@ -743,7 +885,7 @@ class HostService:
             raise HostError(400, "BAD_BATCH", str(e),
                             op_index=getattr(e, "op_index", None)) from None
         self._require_imaging()
-        if not self._op_lock.acquire(blocking=False):
+        if not self._acquire_op_lock():
             raise HostError(409, "BUSY")
         try:
             return self._batch_locked(doc, lease, sess)
@@ -758,10 +900,16 @@ class HostService:
         # Patch around first targeted op; full frame if none (type/key/wait).
         target = next(((op["x"], op["y"]) for op in doc["ops"]
                        if "x" in op and "y" in op), None)
-        from desklib.imaging import ImagingUnavailable, pixel_diff_fraction
+        try:
+            from desklib.imaging import ImagingUnavailable, pixel_diff_fraction
+        except ImportError as e:
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            "imaging import failed",
+                            reason=reason_for_error(e)) from None
         try:
             if target is None:
-                frac = pixel_diff_fraction(base.data, fresh)
+                with self._timed("decode"):
+                    frac = pixel_diff_fraction(base.data, fresh)
             else:
                 half = STALE_PATCH // 2
                 x0 = max(0, min(target[0] - half, self.cfg.width - STALE_PATCH))
@@ -776,10 +924,13 @@ class HostService:
                         raise HostError(409, "STALE_VIEW",
                                         "target outside base_shot region")
                     box_base = (bx, by, bx + STALE_PATCH, by + STALE_PATCH)
-                frac = pixel_diff_fraction(base.data, fresh,
-                                           box_a=box_base, box_b=box_fresh)
-        except ImagingUnavailable:
-            raise HostError(501, "IMAGING_UNAVAILABLE") from None
+                with self._timed("decode"):
+                    frac = pixel_diff_fraction(base.data, fresh,
+                                               box_a=box_base, box_b=box_fresh)
+        except ImagingUnavailable as e:
+            self._note_error("IMAGING_UNAVAILABLE", reason_for_error(e), e)
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            reason=reason_for_error(e)) from None
         if frac > STALE_FRACTION:
             raise HostError(409, "STALE_VIEW",
                             f"patch changed {frac:.1%} since base_shot")
@@ -825,22 +976,27 @@ class HostService:
             except HostError as e:
                 error = e.code
                 break
-            except ImagingUnavailable:
+            except ImagingUnavailable as e:
                 # Before PolicyError: ImagingUnavailable subclasses it.
                 # An undecodable frame in a wait is not failed input:
                 # stop the batch, keep session and lease (U1).
-                error = "STOPPED" if self._stopped(gen) \
-                    else "FRAME_UNREADABLE"
+                if self._stopped(gen):
+                    error = "STOPPED"
+                else:
+                    error = "FRAME_UNREADABLE"
+                    self._note_error(error, reason_for_error(e), e)
                 break
-            except AdapterPolicyError:
+            except AdapterPolicyError as e:
                 if self._stopped(gen):
                     error = "STOPPED"
                 elif getattr(adapter, "sent", True) is False:
                     # Refused before any input child spawned: stop the
                     # batch, keep session and lease (U1).
                     error = "OP_REFUSED"
+                    self._note_error(error, reason_for_error(e), e)
                 else:
                     error = "OUTCOME_UNKNOWN"
+                    self._note_error(error, reason_for_error(e), e)
                     self._lost("input_failed", gen=gen, adapter=adapter)
                 break
             except Exception as e:
@@ -849,6 +1005,7 @@ class HostService:
                 else:
                     # Timed-out/failed input: outcome unknown, untrusted.
                     error = "OUTCOME_UNKNOWN"
+                    self._note_error(error, reason_for_error(e), e)
                     self._lost("input_failed", gen=gen, adapter=adapter)
                 break
             completed += 1
@@ -907,7 +1064,8 @@ class HostService:
                 raise HostError(409, "STOPPED")
             self.sleep(0.2)
             cur = self._capture(adapter, gen)
-            changed = pixel_diff_fraction(prev, cur) > 0.001
+            with self._timed("decode"):
+                changed = pixel_diff_fraction(prev, cur) > 0.001
             if not stable and changed:
                 return True
             if stable:
@@ -929,17 +1087,24 @@ class HostService:
         gen, adapter = self._gen, self._adapter
         if lease is None or sess["state"] != "READY" or adapter is None:
             raise HostError(409, "NO_ACTIVE_SESSION")
-        if not self._op_lock.acquire(blocking=False):
+        if not self._acquire_op_lock():
             raise HostError(409, "BUSY")
         try:
             data = self._capture(adapter, gen)
         finally:
             self._op_lock.release()
-        from desklib.imaging import ImagingUnavailable, jpeg_frame
         try:
-            jpeg = jpeg_frame(data, max_width=1280, quality=70)
-        except ImagingUnavailable:
-            raise HostError(501, "IMAGING_UNAVAILABLE") from None
+            from desklib.imaging import ImagingUnavailable, jpeg_frame
+        except ImportError as e:
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            "imaging import failed",
+                            reason=reason_for_error(e)) from None
+        try:
+            with self._timed("encode"):  # PNG decode + JPEG encode
+                jpeg = jpeg_frame(data, max_width=1280, quality=70)
+        except ImagingUnavailable as e:
+            raise HostError(501, "IMAGING_UNAVAILABLE",
+                            reason=reason_for_error(e)) from None
         if self._stopped(gen) or not self._lease_current(lease["lease_id"]):
             raise HostError(409, "NO_ACTIVE_SESSION")
         with self._state_lock:

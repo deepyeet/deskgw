@@ -83,12 +83,23 @@ class CtlServer:
         if cmd == "arm":
             scope = req.get("scope")
             mode = req.get("mode")
-            if scope == "host" and mode == "control" \
-                    and getattr(self.gw, "host", None) is not None:
-                # Control requires pixel imaging (stale check); fail closed.
-                from desklib.imaging import pillow_available
-                if not pillow_available():
-                    raise PolicyError("control requires Pillow (stale check)")
+            if scope == "host":
+                # Arming host refuses if the self-check fails, naming
+                # the check (U2). Fresh run each arm: a fixed binary/
+                # password/Pillow is picked up without a restart. The
+                # gateway itself stays up either way (Lightroom).
+                host = getattr(self.gw, "host", None)
+                if host is not None:
+                    failed = [c for c in host.run_selfcheck()
+                              if not c["ok"]]
+                    if failed:
+                        raise PolicyError(
+                            "host selfcheck failed: " + ", ".join(
+                                f"{c['name']} ({c['reason']})"
+                                for c in failed))
+                elif getattr(self.gw, "host_enabled", False):
+                    raise PolicyError(
+                        "host selfcheck failed: host_service (UNKNOWN)")
             lease = self.gw.leases.arm(scope, req.get("minutes", 30),
                                        req.get("reason", ""), mode=mode)
             return {"ok": True, "expires": lease["expires"],

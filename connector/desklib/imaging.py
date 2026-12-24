@@ -18,7 +18,8 @@ def _pil():
     try:
         from PIL import Image
     except ImportError:
-        raise ImagingUnavailable("Pillow required for pixel imaging") from None
+        raise ImagingUnavailable("Pillow required for pixel imaging",
+                                 reason="PILLOW_MISSING") from None
     return Image
 
 
