@@ -15,7 +15,9 @@ integration tests. Env: FAKE_RDP_STATE, FAKE_RDP_LOG (argv JSONL with
 type-unicode text redacted; overlay contents never read beyond checking
 a ClearTextPassword line exists, never logged),
 FAKE_RDP_SCENARIO=normal|drop|delay|cert-mismatch|change|status-closed|
-disconnect-fail|connect-fail. Screenshot size follows connect
+disconnect-fail|connect-fail|wait-timeout. Frame number rises on input
+(server sends a new frame), not on screenshot (daemon encodes the held
+frame) -- the U4 frame store keys reuse on it. Screenshot size follows connect
 desktopwidth/height; "change" alters frame colour per screenshot
 (stale/wait tests).
 """
@@ -253,9 +255,11 @@ def main(argv):
             print("Error: no active session", file=sys.stderr); return 1
         if scenario == "drop" and sub == "screenshot":
             print("Error: session dropped", file=sys.stderr); return 1
-        if sub == "screenshot":
-            state["shots"] = state.get("shots", 0) + 1
+        if sub in ("mouse-move", "mouse-button", "wheel",
+                   "type-unicode", "key-scancode"):
             state["frame"] = state.get("frame", 1) + 1
+        elif sub == "screenshot":
+            state["shots"] = state.get("shots", 0) + 1
             rgb = b"\xff\xff\xff" if scenario == "change" \
                 and state["shots"] > 1 else b"\x40\x80\xc0"
             data = _png(state.get("width", 64), state.get("height", 48), rgb)
@@ -265,6 +269,12 @@ def main(argv):
             print(f"wrote {args[0]} ({state.get('width', 64)}x"
                   f"{state.get('height', 48)}, {len(data)} bytes)")
         elif sub == "wait-frame":
+            if scenario == "wait-timeout":
+                print("Error: timed out waiting for frame",
+                      file=sys.stderr)
+                save_state(state_path, state)
+                return 1
+            # A new server frame arrives during the wait.
             state["frame"] = max(state.get("frame", 1), int(args[1]) + 1)
             print(status_report(state, scenario))
     save_state(state_path, state)

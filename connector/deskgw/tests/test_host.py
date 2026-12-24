@@ -52,6 +52,12 @@ class FakeAdapter:
         self.fail_input = False
         self.cancelled = False
         self.sent = False
+        # U4 frame semantics: number rises when the server sends a new
+        # frame (input effect / scripted change), not on screenshot.
+        self.frame_seq = 1
+        self.frame_moves = True
+        self.on_wait = None  # hook(after) run inside wait_frame_after
+        self.captures = 0
 
     def connect(self):
         self.calls.append(("connect", self.mode))
@@ -68,9 +74,28 @@ class FakeAdapter:
 
     def screenshot(self):
         self.calls.append(("screenshot",))
+        self.captures += 1
         if self.fail_screenshot or not self.connected:
             raise RuntimeError("dropped")
         return png(self.color)
+
+    def frame_number(self):
+        if self.fail_screenshot or not self.connected:
+            return None
+        return self.frame_seq
+
+    def wait_frame_after(self, after, timeout_ms):
+        if not self.connected:
+            raise RuntimeError("session ended")
+        if self.on_wait is not None:
+            self.on_wait(after)
+        return self.frame_seq if self.frame_seq > after else None
+
+    def change_screen(self, color):
+        """Scripted desktop change: new colour AND new frame number,
+        as the real daemon would report."""
+        self.color = color
+        self.frame_seq += 1
 
     def move(self, x, y):
         self._input(("move", x, y))
@@ -93,6 +118,8 @@ class FakeAdapter:
     def _input(self, call):
         self.sent = True
         self.calls.append(call)
+        if self.frame_moves:
+            self.frame_seq += 1
         if self.fail_input:
             raise RuntimeError("input boom")
 
@@ -357,7 +384,7 @@ class TestBatch(unittest.TestCase):
     def test_stale_view_zero_input(self):
         gw, svc, adapters, _ = self._control()
         shot = svc.screenshot()
-        adapters[0].color = (255, 255, 255)  # desktop changed since base
+        adapters[0].change_screen((255, 255, 255))  # changed since base
         before = list(adapters[0].calls)
         with self.assertRaises(HostError) as cm:
             svc.batch({"base_shot": shot.shot_id,
@@ -477,24 +504,33 @@ class TestRefusedInputU1(unittest.TestCase):
         shot = svc.screenshot()
         adapter = adapters[0]
         orig_screenshot = adapter.screenshot
-        calls = {"n": 0}
         corrupt = png()[:33] + b"\x00" * 100  # header/size ok, undecodable
+        state = {"corrupt": False}
+        orig_click = adapter.click
+
+        def click(x, y, button="left", count=1):
+            orig_click(x, y, button, count)  # bumps frame number
+            state["corrupt"] = True
 
         def screenshot():
-            calls["n"] += 1
-            # 1 = stale-check capture (valid); wait captures are corrupt.
-            if calls["n"] == 1:
-                return orig_screenshot()
-            adapter.calls.append(("screenshot",))
-            return corrupt
+            if state["corrupt"]:
+                adapter.calls.append(("screenshot",))
+                adapter.captures += 1
+                return corrupt
+            return orig_screenshot()
+        adapter.click = click
         adapter.screenshot = screenshot
+        # U4: the wait only captures when a newer frame arrives; the
+        # click's new frame is the undecodable one.
         out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "click", "x": 1, "y": 1, "button": "left", "count": 1},
             {"op": "wait_stable", "quiet_ms": 400, "timeout_ms": 5000}]})
         self.assertEqual(out["error"], "FRAME_UNREADABLE")
-        self.assertEqual(out["completed_ops"], 0)
+        self.assertEqual(out["completed_ops"], 1)
         self.assertTrue(gw.leases.active("host"))
         self.assertEqual(gw.sessions.get("host")["state"], "READY")
         adapter.screenshot = orig_screenshot
+        adapter.click = orig_click
         shot = svc.screenshot()
         out = svc.batch({"base_shot": shot.shot_id,
                          "ops": [{"op": "move", "x": 1, "y": 1}]})
@@ -593,7 +629,7 @@ class TestRefusedInputU1(unittest.TestCase):
         self.assertEqual((code, out["error"]), (400, "BAD_REGION"))
         self.assertIn("detail", out)
         # STALE_VIEW: detail.
-        adapters[0].color = (255, 255, 255)
+        adapters[0].change_screen((255, 255, 255))
         doc = {"base_shot": sid, "ops": [{"op": "move", "x": 1, "y": 1}]}
         code, _, body, _ = api.handle("POST", "/v1/host/batch", AUTH,
                                       json.dumps(doc).encode())
@@ -876,13 +912,16 @@ class TestErrorsSelfcheckTimingsU2(unittest.TestCase):
         code, _, body, hdr = api.handle(
             "POST", "/v1/host/screenshot", AUTH,
             json.dumps({"region": [0, 0, 40, 30]}).encode())
-        self.assertIn('captures;desc="1"', hdr["Server-Timing"])
+        # U4 frame store: same frame number, region crops the stored
+        # frame -- zero captures.
+        self.assertIn('captures;desc="0"', hdr["Server-Timing"])
         doc = {"base_shot": sid, "ops": [{"op": "move", "x": 5, "y": 5}]}
         code, _, body, hdr = api.handle("POST", "/v1/host/batch", AUTH,
                                         json.dumps(doc).encode())
         self.assertEqual(json.loads(body)["completed_ops"], 1)
-        # Stale-check capture + post-shot capture.
-        self.assertIn('captures;desc="2"', hdr["Server-Timing"])
+        # U4: stale check reuses the stored frame (0 captures); the
+        # move's new frame makes the post-shot capture once.
+        self.assertIn('captures;desc="1"', hdr["Server-Timing"])
         self.assertEqual(hdr["X-Lease-Mode"], "control")
         # Leased error responses carry them too, with {error, reason}.
         doc = {"base_shot": sid, "ops": [{"op": "key", "chord": "foo"}]}
@@ -1137,6 +1176,258 @@ class TestReviewRegressions(unittest.TestCase):
         with self.assertRaises(OSError):
             gw2.leases.clear_kill()
         self.assertTrue(gw2.leases.killed)
+
+
+class TestFrameStoreU4(unittest.TestCase):
+    """U4: frame store keyed on (epoch, frame number), correct waits,
+    stale-check gaps closed, live view never BUSYs the agent."""
+
+    def _control(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc, mode="control")
+        return gw, svc, adapters, clock
+
+    def test_probe_a_fast_ui_wait_change_after_click(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        orig_click = adapters[0].click
+
+        def click(x, y, button="left", count=1):
+            orig_click(x, y, button, count)
+            adapters[0].color = (255, 255, 255)  # menu already open
+        adapters[0].click = click
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "click", "x": 10, "y": 10, "button": "left", "count": 1},
+            {"op": "wait_change", "timeout_ms": 5000}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (2, None))
+
+    def test_probe4_type_before_click_full_frame_checked(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        # Left half changes; click patch at bottom-right is untouched.
+        from PIL import Image
+        img = Image.new("RGB", (W, H), adapters[0].color)
+        for x in range(W // 2):
+            for y in range(H):
+                img.putpixel((x, y), (255, 255, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        changed = buf.getvalue()
+        adapters[0].screenshot = lambda: changed
+        adapters[0].frame_seq += 1
+        # Click alone: patch unchanged, passes.
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "click", "x": 300, "y": 220, "button": "left",
+             "count": 1}]})
+        self.assertEqual(out["error"], None)
+        # Type before the click: full frame checked, STALE, zero input.
+        shot = svc.get_shot(out["shot_id"])
+        adapters[0].frame_seq += 1
+        # Base is now the changed frame; revert screen to solid.
+        adapters[0].screenshot = lambda: png((64, 128, 192))
+        before = [c for c in adapters[0].calls if c[0] in ("type", "click")]
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": shot.shot_id, "ops": [
+                {"op": "type", "text": "hello"},
+                {"op": "click", "x": 300, "y": 220, "button": "left",
+                 "count": 1}]})
+        self.assertEqual(cm.exception.code, "STALE_VIEW")
+        after = [c for c in adapters[0].calls if c[0] in ("type", "click")]
+        self.assertEqual(before, after)  # zero input delivered
+
+    def test_probe5b_region_base_key_only_not_false_stale(self):
+        gw, svc, adapters, _ = self._control()
+        region = svc.screenshot(region=[10, 10, 80, 60])
+        self.assertEqual(region.frame_number, adapters[0].frame_seq)
+        adapters[0].frame_seq += 1  # new frame, same picture
+        out = svc.batch({"base_shot": region.shot_id, "ops": [
+            {"op": "key", "chord": "esc"}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+
+    def test_probe5c_small_region_click_inside_passes(self):
+        gw, svc, adapters, _ = self._control()
+        region = svc.screenshot(region=[10, 10, 32, 24])  # < 64x64
+        adapters[0].frame_seq += 1
+        out = svc.batch({"base_shot": region.shot_id, "ops": [
+            {"op": "click", "x": 20, "y": 20, "button": "left",
+             "count": 1}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+        # Target outside the region base is still STALE.
+        region = svc.screenshot(region=[10, 10, 32, 24])
+        adapters[0].frame_seq += 1
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": region.shot_id, "ops": [
+                {"op": "click", "x": 200, "y": 200, "button": "left",
+                 "count": 1}]})
+        self.assertEqual(cm.exception.code, "STALE_VIEW")
+
+    def test_frame_number_never_moves_batch_zero_captures(self):
+        gw, svc, adapters, _ = self._control()
+        adapters[0].frame_moves = False
+        shot = svc.screenshot()
+        self.assertEqual(shot.frame_number, 1)
+        adapters[0].captures = 0
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "click", "x": 5, "y": 5, "button": "left", "count": 1},
+            {"op": "key", "chord": "esc"}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (2, None))
+        self.assertEqual(adapters[0].captures, 0)  # not 2
+        svc.screenshot()
+        self.assertEqual(adapters[0].captures, 0)
+
+    def test_reopen_same_frame_number_epoch_differs_no_reuse(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        svc.session_close()
+        self.assertIsNone(svc.frames.peek())  # teardown clears store
+        gw.leases.revoke_host("t")
+        arm_open(gw, svc, mode="control")
+        adapters[1].color = (10, 20, 30)
+        adapters[1].frame_seq = 1  # same number, new epoch
+        shot2 = svc.screenshot()
+        self.assertEqual(adapters[1].captures, 1)  # captured, not reused
+        self.assertNotEqual(shot2.sha256, shot.sha256)
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": shot.shot_id, "ops": [
+                {"op": "move", "x": 1, "y": 1}]})
+        self.assertEqual(cm.exception.code, "STALE_VIEW")
+
+    def test_frame_store_label_older_never_newer(self):
+        from deskgw.frames import FrameStore
+        store = FrameStore()
+
+        class Stub:
+            def __init__(self):
+                self.number = 5
+                self.captures = 0
+
+            def frame_number(self):
+                return self.number
+
+            def screenshot(self):
+                self.captures += 1
+                self.number += 1  # frame arrives during capture
+                return png()
+        stub = Stub()
+        frame = store.current(stub, gen=0, epoch=1)
+        self.assertEqual(frame.number, 5)  # label read before capture
+        store.current(stub, gen=0, epoch=1)
+        self.assertEqual(stub.captures, 2)  # next call captures again
+        # Number None always captures; still_current False never stores.
+        stub.frame_number = lambda: None
+        store.current(stub, gen=0, epoch=1)
+        self.assertEqual(stub.captures, 3)
+        store2 = FrameStore()
+        store2.current(stub, gen=1, epoch=1, still_current=lambda: False)
+        self.assertIsNone(store2.peek())
+
+    def test_stop_during_wait_returns_fast_stores_nothing(self):
+        gw, svc, adapters, _ = self._control()
+        svc.clock = time.time
+        svc.sleep = time.sleep
+        shot = svc.screenshot()
+        outcome = {}
+
+        def run_batch():
+            try:
+                outcome["out"] = svc.batch(
+                    {"base_shot": shot.shot_id, "ops": [
+                        {"op": "wait_change", "timeout_ms": 30000}]})
+            except HostError as e:
+                outcome["error"] = e.code
+        t = threading.Thread(target=run_batch)
+        started = time.time()
+        t.start()
+        time.sleep(0.3)
+        self.assertTrue(gw.stop_host(source="ctl"))
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertLess(time.time() - started, 2)
+        self.assertEqual(outcome.get("out", {}).get("error"), "STOPPED")
+        self.assertIsNone(svc.frames.peek())
+        self.assertFalse(gw.leases.active("host"))
+
+    def test_live_view_serves_stored_and_never_busys_screenshot(self):
+        gw, svc, adapters, _ = self._control()
+        svc.screenshot()  # populate the store
+        # Lock held (agent op in flight): live serves the stored frame.
+        self.assertTrue(svc._op_lock.acquire(blocking=False))
+        try:
+            jpeg = svc.live_frame()
+        finally:
+            svc._op_lock.release()
+        self.assertTrue(jpeg.startswith(b"\xff\xd8"))
+        # Continuous live view: screenshots wait for the lock (2s)
+        # instead of failing BUSY.
+        stop = threading.Event()
+        errors = []
+
+        def viewer():
+            while not stop.is_set():
+                try:
+                    svc.live_frame()
+                except HostError as e:
+                    errors.append(e.code)
+                time.sleep(0.005)
+        t = threading.Thread(target=viewer)
+        t.start()
+        try:
+            for _ in range(5):
+                svc.screenshot()
+        finally:
+            stop.set()
+            t.join(5)
+        self.assertEqual(errors, [])
+
+    def test_wait_stable_blinking_caret_does_not_reset(self):
+        gw, svc, adapters, clock = self._control()
+        shot = svc.screenshot()
+        from PIL import Image
+        img = Image.new("RGB", (W, H), adapters[0].color)
+        img.putpixel((5, 5), (255, 255, 255))  # caret: 1 pixel
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        caret = buf.getvalue()
+        state = {"on": False}
+
+        def on_wait(after):
+            # Caret frame arrives during the wait slice: time passes.
+            clock.t += 0.25
+            state["on"] = not state["on"]
+            adapters[0].frame_seq += 1
+        adapters[0].on_wait = on_wait
+        adapters[0].screenshot = lambda: caret if state["on"] else png()
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "wait_stable", "quiet_ms": 400, "timeout_ms": 5000}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+
+    def test_wait_change_during_wait(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        adapters[0].on_wait = lambda after: adapters[0].change_screen(
+            (255, 255, 255))
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "wait_change", "timeout_ms": 5000}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+
+    def test_screenshot_waits_for_op_lock(self):
+        gw, svc, adapters, _ = self._control()
+        svc.screenshot()
+        self.assertTrue(svc._op_lock.acquire(blocking=False))
+        outcome = {}
+
+        def shoot():
+            try:
+                outcome["shot"] = svc.screenshot()
+            except HostError as e:
+                outcome["error"] = e.code
+        t = threading.Thread(target=shoot)
+        t.start()
+        time.sleep(0.3)
+        svc._op_lock.release()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertIn("shot", outcome)
 
 
 class TestFakeCliIntegration(unittest.TestCase):

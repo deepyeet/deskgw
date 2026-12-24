@@ -277,6 +277,49 @@ class ReasonU2Tests(unittest.TestCase):
         self.assertTrue(a.sent)
 
 
+class FrameNumberU4Tests(unittest.TestCase):
+    """U4: frame_number() -> int|None; wait_frame_after() -> int|None
+    on timeout, raises when the session ended (message text is the
+    only discriminator)."""
+    def _adapter(self, runner):
+        return RdpAdapter(Path("/bin/x"),cfg(),timeout_s=1.0,runner=runner)
+    def test_frame_number_connected_and_none_cases(self):
+        class P:
+            returncode=0
+            def __init__(self,out=b"",err=b""): self.stdout=out; self.stderr=err
+        a=self._adapter(lambda argv,stdin,t: P(
+            b"state: Connected\nframe: 42\ncredentials loaded: true\n"))
+        self.assertEqual(a.frame_number(),42)
+        a=self._adapter(lambda argv,stdin,t: P(b"state: NoSession\n"))
+        self.assertIsNone(a.frame_number())
+        a=self._adapter(lambda argv,stdin,t: P(b"state: Connected\n"))
+        self.assertIsNone(a.frame_number())
+        def boom(argv,stdin,t): raise OSError("no daemon")
+        self.assertIsNone(self._adapter(boom).frame_number())
+    def test_wait_frame_after_newer_timeout_and_ended(self):
+        class P:
+            def __init__(self,rc=0,out=b"",err=b""):
+                self.returncode=rc; self.stdout=out; self.stderr=err
+        a=self._adapter(lambda argv,stdin,t: P(
+            out=b"state: Connected\nframe: 7\n"))
+        self.assertEqual(a.wait_frame_after(6,1000),7)
+        self.assertIsNone(a.wait_frame_after(7,1000))  # not newer
+        a=self._adapter(lambda argv,stdin,t: P(
+            rc=1,err=b"Error: timed out waiting for frame"))
+        self.assertIsNone(a.wait_frame_after(6,1000))
+        a=self._adapter(lambda argv,stdin,t: P(
+            rc=1,err=b"Error: session ended while waiting"))
+        with self.assertRaises(AdapterError):
+            a.wait_frame_after(6,1000)
+        a=self._adapter(lambda argv,stdin,t: P(
+            out=b"state: Disconnected\nframe: 7\n"))
+        with self.assertRaises(AdapterError):
+            a.wait_frame_after(6,1000)
+        with self.assertRaises(PolicyError):
+            a.wait_frame_after(-1,1000)
+        with self.assertRaises(PolicyError):
+            a.wait_frame_after(6,60001)
+
 class FakeIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); td=Path(self.tmp.name)
@@ -307,6 +350,17 @@ class FakeIntegrationTests(unittest.TestCase):
         overlay=[argv[4] for argv in self.recorded()
                  if argv[1]=="daemon" and len(argv)>3 and argv[2]=="start"][0]
         self.assertFalse(os.path.exists(overlay))
+    def test_frame_number_rises_on_input_not_screenshot(self):
+        self.a.connect()
+        n=self.a.frame_number(); self.assertIsNotNone(n)
+        self.a.screenshot()
+        self.assertEqual(self.a.frame_number(),n)
+        self.a.click(10,10)
+        self.assertGreater(self.a.frame_number(),n)
+        os.environ["FAKE_RDP_SCENARIO"]="wait-timeout"
+        self.assertIsNone(self.a.wait_frame_after(self.a.frame_number(),100))
+        self.a.disconnect()
+        self.assertIsNone(self.a.frame_number())
     def test_drop_surfaces_error(self):
         self.a.connect(); os.environ["FAKE_RDP_SCENARIO"]="drop"
         with self.assertRaises(AdapterError): self.a.screenshot()

@@ -841,21 +841,67 @@ class RdpAdapter:
                 if error is None: error = e
         if error is not None: raise error
 
+    def frame_number(self):
+        """Daemon frame number of the held frame, or None if it cannot
+        be read (no session, status failure, unparsable report). None
+        means "always capture" to the frame store; the capture then
+        surfaces the real session failure."""
+        try:
+            report = self._status_report()
+        except Exception:
+            return None
+        if report.get("state", "").replace(" ", "").lower() != "connected":
+            return None
+        m = re.match(r"(\d+)", report.get("frame", ""))
+        return int(m.group(1)) if m else None
+
+    def wait_frame_after(self, after, timeout_ms):
+        """Wait for a frame newer than `after`; return its number, or
+        None on timeout. A session that ended while waiting raises
+        AdapterError -- the daemon's timeout and session-ended replies
+        differ only in message text, so that text is the discriminator
+        (U4)."""
+        if not isinstance(after, int) or isinstance(after, bool) \
+                or not 0 <= after <= 2**31 - 1:
+            raise PolicyError("bad after_frame")
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) \
+                or not 0 <= timeout_ms <= 60000:
+            raise PolicyError("bad wait timeout")
+        proc_timeout = max(self._timeout, timeout_ms / 1000.0 + 5.0)
+        try:
+            out = self._run(self._build_argv(
+                "wait-frame", "--after-frame", str(after),
+                "--timeout-ms", str(timeout_ms)), timeout_s=proc_timeout)
+        except AdapterTimeout:
+            return None  # child killed at proc timeout: no new frame
+        except AdapterError as e:
+            text = str(e).lower()
+            if "timed out" in text or "timeout" in text:
+                return None
+            raise  # session ended / no session / CLI failure
+        report = {}
+        for line in out.decode("utf-8", "replace").splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                report[key.strip().lower()] = value.strip()
+        if report.get("state", "").replace(" ", "").lower() not in (
+                "connected", ""):
+            raise AdapterError(
+                f"session ended while waiting for frame "
+                f"(state={report.get('state')!r})", reason="CLI_ERROR")
+        m = re.match(r"(\d+)", report.get("frame", ""))
+        if not m:
+            raise AdapterError("bad wait-frame output", reason="CLI_ERROR")
+        number = int(m.group(1))
+        return number if number > after else None
+
     def wait_frame(self, timeout_ms):
         """Wait for a frame newer than the current one; return its number."""
         if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) \
                 or not 0 <= timeout_ms <= 60000:
             raise PolicyError("bad wait timeout")
-        frame = self._status_report().get("frame", "")
-        m = re.match(r"(\d+)", frame)
-        after = int(m.group(1)) if m else 0
-        proc_timeout = max(self._timeout, timeout_ms / 1000.0 + 5.0)
-        out = self._run(self._build_argv(
-            "wait-frame", "--after-frame", str(after),
-            "--timeout-ms", str(timeout_ms)), timeout_s=proc_timeout)
-        for line in out.decode("utf-8", "replace").splitlines():
-            key, sep, value = line.partition(":")
-            if sep and key.strip().lower() == "frame":
-                m = re.match(r"\s*(\d+)", value)
-                if m: return int(m.group(1))
-        raise AdapterError("bad wait-frame output", reason="CLI_ERROR")
+        after = self.frame_number() or 0
+        number = self.wait_frame_after(after, timeout_ms)
+        if number is None:
+            raise AdapterTimeout("wait-frame timed out", reason="CLI_ERROR")
+        return number

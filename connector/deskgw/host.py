@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .core import PolicyError
+from .frames import Frame, FrameStore
 from .selfcheck import (COUNTED_CONNECT_REASONS, health_of, read_version,
                         reason_for_error, run_selfcheck)
 
@@ -208,6 +209,7 @@ class Shot:
     width: int = 0
     height: int = 0
     expires: float = 0.0
+    frame_number: int = None  # daemon frame this shot was taken from (U4)
 
 
 class ScreenshotCache:
@@ -231,7 +233,7 @@ class ScreenshotCache:
                 break
             self._shots.pop(next(iter(self._shots)))
 
-    def make(self, data, epoch, region, width, height):
+    def make(self, data, epoch, region, width, height, frame_number=None):
         """Build a Shot (id/hash) without caching it, so the caller can
         audit and revalidate the lease before the frame becomes fetchable
         (review B2: STOP mid-capture must not repopulate the cache)."""
@@ -239,7 +241,8 @@ class ScreenshotCache:
                     sha256=hashlib.sha256(data).hexdigest(), epoch=epoch,
                     region=tuple(region) if region else None,
                     width=width, height=height,
-                    expires=self.clock() + self.ttl)
+                    expires=self.clock() + self.ttl,
+                    frame_number=frame_number)
 
     def store(self, shot):
         with self._lock:
@@ -249,8 +252,9 @@ class ScreenshotCache:
                 raise HostError(413, "SHOT_TOO_LARGE")
         return shot
 
-    def put(self, data, epoch, region, width, height):
-        return self.store(self.make(data, epoch, region, width, height))
+    def put(self, data, epoch, region, width, height, frame_number=None):
+        return self.store(self.make(data, epoch, region, width, height,
+                                    frame_number=frame_number))
 
     def get(self, shot_id):
         with self._lock:
@@ -364,6 +368,12 @@ class HostService:
         self._release_file = release_file
         self._factory = adapter_factory or config.adapter_factory()
         self.cache = ScreenshotCache(ttl=config.shot_ttl_seconds, clock=clock)
+        # U4 frame store: last captured frame keyed on (epoch, daemon
+        # frame number). Cleared with the cache under _state_lock.
+        self.frames = FrameStore()
+        # Frame the store held before the most recent input op in the
+        # current batch: wait_change's reference (probe A).
+        self._last_input_frame = None
         self._op_lock = threading.Lock()
         self._cancel = threading.Event()
         # _state_lock + _gen linearize STOP/teardown against connect,
@@ -448,11 +458,23 @@ class HostService:
         finally:
             self._record(stage, time.monotonic() - started)
 
-    def _acquire_op_lock(self):
+    def _acquire_op_lock(self, timeout=0.0):
         started = time.monotonic()
-        acquired = self._op_lock.acquire(blocking=False)
+        if timeout > 0:
+            acquired = self._op_lock.acquire(timeout=timeout)
+        else:
+            acquired = self._op_lock.acquire(blocking=False)
         self._record("lock", time.monotonic() - started)
         return acquired
+
+    def _recheck_after_lock(self, lease, sess):
+        """After waiting for the op lock (U4), lease and session must
+        still be the ones validated before the wait."""
+        if not self._lease_current(lease["lease_id"]):
+            raise HostError(403, "LEASE_REQUIRED")
+        if self._adapter is None or self.gw.sessions.get("host") != {
+                "state": "READY", "epoch": sess["epoch"]}:
+            raise HostError(409, "SESSION_NOT_READY")
 
     # -- lifecycle ------------------------------------------------------
     @property
@@ -477,6 +499,8 @@ class HostService:
             adapter, self._adapter = self._adapter, None
             view, self._view = self._view, None
             self.cache.clear()
+            self.frames.clear()
+            self._last_input_frame = None
         return adapter, view
 
     def _disconnect(self, adapter):
@@ -537,6 +561,8 @@ class HostService:
             current, self._adapter = self._adapter, None
             view, self._view = self._view, None
             self.cache.clear()
+            self.frames.clear()
+            self._last_input_frame = None
         self._cancel.set()
         try:
             if current is not None:
@@ -786,14 +812,28 @@ class HostService:
                             reason="CLI_ERROR")
         return data
 
+    def _current_frame(self, adapter, gen, epoch):
+        """Frame-store current frame (U4): reuse on exact (epoch,
+        frame number) match, else capture via _capture (which owns
+        SESSION_LOST/size/timing semantics). A capture racing teardown
+        is not stored."""
+        return self.frames.current(
+            adapter, gen, epoch,
+            capture=lambda: self._capture(adapter, gen),
+            still_current=lambda: not self._stopped(gen)
+            and self._adapter is adapter)
+
     # -- screenshots ----------------------------------------------------------
     def screenshot(self, region=None):
         self._require_enabled()
         lease = self._require_lease("view")
         sess = self._require_ready()
-        if not self._acquire_op_lock():
+        # Wait up to 2s for the op lock before BUSY (U4): live view
+        # holding it briefly must not fail the agent's look.
+        if not self._acquire_op_lock(timeout=2.0):
             raise HostError(409, "BUSY")
         try:
+            self._recheck_after_lock(lease, sess)
             return self._screenshot_locked(lease, sess, region)
         finally:
             self._op_lock.release()
@@ -821,7 +861,8 @@ class HostService:
                 or self.gw.sessions.get("host") != {
                     "state": "READY", "epoch": sess["epoch"]}:
             raise HostError(409, "STOPPED")
-        data = self._capture(adapter, gen)
+        frame = self._current_frame(adapter, gen, sess["epoch"])
+        data = frame.png
         w, h = self.cfg.width, self.cfg.height
         if region is not None:
             try:
@@ -833,7 +874,8 @@ class HostService:
             w, h = region[2], region[3]
         if self._stopped(gen) or not self._lease_current(lease["lease_id"]):
             raise HostError(409, "STOPPED")
-        shot = self.cache.make(data, sess["epoch"], region, w, h)
+        shot = self.cache.make(data, sess["epoch"], region, w, h,
+                               frame_number=frame.number)
         # Audit before the frame becomes fetchable; failure returns nothing.
         self.gw.audit.append("screenshot", {
             "shot_id": shot.shot_id, "sha256": shot.sha256,
@@ -885,55 +927,86 @@ class HostService:
             raise HostError(400, "BAD_BATCH", str(e),
                             op_index=getattr(e, "op_index", None)) from None
         self._require_imaging()
-        if not self._acquire_op_lock():
+        if not self._acquire_op_lock(timeout=2.0):
             raise HostError(409, "BUSY")
         try:
+            self._recheck_after_lock(lease, sess)
             return self._batch_locked(doc, lease, sess)
         finally:
             self._op_lock.release()
 
     def _stale_check(self, doc, sess, gen=None, adapter=None):
+        """Stale-view guard (U4 rules): equal frame numbers pass with
+        no diff. Otherwise check the 64x64 patch at the first op with
+        coordinates, AND the full frame if any key/type comes before
+        it or there is no such op (probe 4: text into an unchecked
+        window). A region base compares against the same region, with
+        the patch shrunk to fit it (probes 5b/5c)."""
         base = self.cache.get(doc["base_shot"])
         if base is None or base.epoch != sess["epoch"]:
             raise HostError(409, "STALE_VIEW", "base_shot missing/expired/old epoch")
-        fresh = self._capture(adapter, gen)
-        # Patch around first targeted op; full frame if none (type/key/wait).
-        target = next(((op["x"], op["y"]) for op in doc["ops"]
-                       if "x" in op and "y" in op), None)
+        fresh = self._current_frame(adapter, gen, sess["epoch"])
+        if base.frame_number is not None \
+                and fresh.number == base.frame_number:
+            return base  # same daemon frame: same picture, no diff
         try:
-            from desklib.imaging import ImagingUnavailable, pixel_diff_fraction
+            from desklib.imaging import ImagingUnavailable
         except ImportError as e:
             raise HostError(501, "IMAGING_UNAVAILABLE",
                             "imaging import failed",
                             reason=reason_for_error(e)) from None
-        try:
-            if target is None:
-                with self._timed("decode"):
-                    frac = pixel_diff_fraction(base.data, fresh)
+        base_frame = Frame(base.frame_number, base.epoch, base.data,
+                           base.sha256)
+        ops = doc["ops"]
+        coord_index = next((i for i, op in enumerate(ops)
+                            if "x" in op and "y" in op), None)
+        target = None
+        if coord_index is not None:
+            target = (ops[coord_index]["x"], ops[coord_index]["y"])
+        full_needed = coord_index is None or any(
+            op["op"] in ("key", "type") for op in ops[:coord_index])
+        checks = []  # (label, box_base, box_fresh)
+        if full_needed:
+            if base.region is None:
+                checks.append(("full frame", None, None))
             else:
-                half = STALE_PATCH // 2
-                x0 = max(0, min(target[0] - half, self.cfg.width - STALE_PATCH))
-                y0 = max(0, min(target[1] - half, self.cfg.height - STALE_PATCH))
-                box_fresh = (x0, y0, x0 + STALE_PATCH, y0 + STALE_PATCH)
-                if base.region is None:
-                    box_base = box_fresh
-                else:
-                    bx, by = x0 - base.region[0], y0 - base.region[1]
-                    if bx < 0 or by < 0 or bx + STALE_PATCH > base.region[2] \
-                            or by + STALE_PATCH > base.region[3]:
-                        raise HostError(409, "STALE_VIEW",
-                                        "target outside base_shot region")
-                    box_base = (bx, by, bx + STALE_PATCH, by + STALE_PATCH)
-                with self._timed("decode"):
-                    frac = pixel_diff_fraction(base.data, fresh,
-                                               box_a=box_base, box_b=box_fresh)
+                rx, ry, rw, rh = base.region
+                checks.append(("full frame", (0, 0, rw, rh),
+                               (rx, ry, rx + rw, ry + rh)))
+        if target is not None:
+            if base.region is not None:
+                rx, ry, rw, rh = base.region
+                if not (rx <= target[0] < rx + rw
+                        and ry <= target[1] < ry + rh):
+                    raise HostError(409, "STALE_VIEW",
+                                    "target outside base_shot region")
+                size = min(STALE_PATCH, rw, rh)
+                x0 = min(max(rx, target[0] - size // 2), rx + rw - size)
+                y0 = min(max(ry, target[1] - size // 2), ry + rh - size)
+                checks.append(("patch", (x0 - rx, y0 - ry,
+                                         x0 - rx + size, y0 - ry + size),
+                               (x0, y0, x0 + size, y0 + size)))
+            else:
+                size = min(STALE_PATCH, self.cfg.width, self.cfg.height)
+                x0 = min(max(0, target[0] - size // 2),
+                         self.cfg.width - size)
+                y0 = min(max(0, target[1] - size // 2),
+                         self.cfg.height - size)
+                box = (x0, y0, x0 + size, y0 + size)
+                checks.append(("patch", box, box))
+        try:
+            with self._timed("decode"):
+                for label, box_base, box_fresh in checks:
+                    frac = base_frame.diff_fraction(
+                        fresh, box_self=box_base, box_other=box_fresh)
+                    if frac > STALE_FRACTION:
+                        raise HostError(
+                            409, "STALE_VIEW",
+                            f"{label} changed {frac:.1%} since base_shot")
         except ImagingUnavailable as e:
             self._note_error("IMAGING_UNAVAILABLE", reason_for_error(e), e)
             raise HostError(501, "IMAGING_UNAVAILABLE",
                             reason=reason_for_error(e)) from None
-        if frac > STALE_FRACTION:
-            raise HostError(409, "STALE_VIEW",
-                            f"patch changed {frac:.1%} since base_shot")
         return base
 
     def _batch_locked(self, doc, lease, sess):
@@ -941,6 +1014,7 @@ class HostService:
         from desklib.batch import redacted_batch_summary
         from desklib.imaging import ImagingUnavailable
         gen, adapter = self._gen, self._adapter
+        self._last_input_frame = None
         base = self._stale_check(doc, sess, gen, adapter)  # zero input if stale
         # Intent audit BEFORE any input; failure is fail-closed.
         self.gw.audit.append("batch_intent", {
@@ -968,8 +1042,12 @@ class HostService:
                     adapter.sent = False
                 except Exception:
                     pass
+            if op["op"] in ("move", "click", "drag", "scroll",
+                            "type", "key"):
+                # wait_change's reference: frame held before this input.
+                self._last_input_frame = self.frames.peek()
             try:
-                self._run_op(op, deadline, gen, adapter)
+                self._run_op(op, deadline, gen, adapter, sess["epoch"])
             except _WaitTimeout:
                 error = "WAIT_TIMEOUT"
                 break
@@ -1027,7 +1105,7 @@ class HostService:
                 "shot_id": shot_id, "shot_sha256": shot_sha,
                 "epoch": sess["epoch"]}
 
-    def _run_op(self, op, deadline, gen=None, adapter=None):
+    def _run_op(self, op, deadline, gen=None, adapter=None, epoch=None):
         a, kind = adapter if adapter is not None else self._adapter, op["op"]
         if a is None:
             raise HostError(409, "STOPPED")
@@ -1045,54 +1123,125 @@ class HostService:
             a.key(op["chord"])
         elif kind == "wait_change":
             if not self._wait(op["timeout_ms"], deadline, stable=False,
-                              gen=gen, adapter=a):
+                              gen=gen, adapter=a, epoch=epoch):
                 raise _WaitTimeout()
         elif kind == "wait_stable":
             if not self._wait(op["timeout_ms"], deadline, stable=True,
-                              quiet_ms=op["quiet_ms"], gen=gen, adapter=a):
+                              quiet_ms=op["quiet_ms"],
+                              gen=gen, adapter=a, epoch=epoch):
                 raise _WaitTimeout()
 
+    def _wait_slice(self, adapter, after_number, slice_ms, gen):
+        """Block up to slice_ms for a newer frame. STOP never queues:
+        slices are <=250ms and cancel kills the wait child, so a wait
+        returns promptly after STOP. Session-ended raises SESSION_LOST
+        (lease revoked, as a failed capture would)."""
+        if self._cancel.is_set():
+            raise HostError(409, "STOPPED")
+        wait_after = getattr(adapter, "wait_frame_after", None)
+        if after_number is None or wait_after is None:
+            self.sleep(slice_ms / 1000.0)
+            return None
+        started = self.clock()
+        try:
+            number = wait_after(after_number, int(slice_ms))
+        except HostError:
+            raise
+        except Exception as e:
+            if gen is not None and self._stopped(gen):
+                raise HostError(409, "STOPPED") from None
+            reason = reason_for_error(e)
+            self._note_error("SESSION_LOST", reason, e)
+            self._lost("wait_failed", gen=gen, adapter=adapter)
+            raise HostError(502, "SESSION_LOST", type(e).__name__,
+                            reason=reason) from None
+        elapsed = self.clock() - started
+        if number is None and elapsed < slice_ms / 1000.0:
+            # Instant-returning adapter (fake) timed out without
+            # blocking: pace the loop so deadline/quiet clocks advance.
+            # A newer frame returns at once, unpaced.
+            self.sleep(slice_ms / 1000.0 - elapsed)
+        if self._cancel.is_set():
+            raise HostError(409, "STOPPED")
+        return number
+
     def _wait(self, timeout_ms, deadline, stable, quiet_ms=0,
-              gen=None, adapter=None):
-        """Poll frames in-gateway; compared and discarded, never cached."""
-        from desklib.imaging import pixel_diff_fraction
+              gen=None, adapter=None, epoch=None):
+        """Wait on frame numbers (U4). wait_change compares against
+        the last frame the store held before the most recent input,
+        so a UI that already reacted to the click counts (probe A).
+        wait_stable: quiet means no newer frame for quiet_ms, or only
+        frames differing by <=0.1% (a blinking caret does not reset
+        it). Compared frames are discarded, never cached as shots."""
         end = min(deadline, self.clock() + timeout_ms / 1000.0)
-        prev = self._capture(adapter, gen)
-        stable_since = self.clock()
-        while self.clock() < end:
-            if self._cancel.is_set():
-                raise HostError(409, "STOPPED")
-            self.sleep(0.2)
-            cur = self._capture(adapter, gen)
+        if stable:
+            prev = self._current_frame(adapter, gen, epoch)
             with self._timed("decode"):
-                changed = pixel_diff_fraction(prev, cur) > 0.001
-            if not stable and changed:
-                return True
-            if stable:
+                prev.grey()  # undecodable frame: FRAME_UNREADABLE (U1)
+            stable_since = self.clock()
+            while True:
+                if self._cancel.is_set():
+                    raise HostError(409, "STOPPED")
+                now = self.clock()
+                if (now - stable_since) * 1000 >= quiet_ms:
+                    return True
+                if now >= end:
+                    return False
+                slice_ms = min(250.0, (end - now) * 1000,
+                               quiet_ms - (now - stable_since) * 1000)
+                self._wait_slice(adapter, prev.number,
+                                 max(1.0, slice_ms), gen)
+                cur = self._current_frame(adapter, gen, epoch)
+                if cur.number is not None and cur.number == prev.number:
+                    continue  # no newer frame: quiet keeps accruing
+                with self._timed("decode"):
+                    changed = prev.diff_fraction(cur) > 0.001
                 if changed:
                     stable_since = self.clock()
-                elif (self.clock() - stable_since) * 1000 >= quiet_ms:
-                    return True
-            prev = cur
-        return stable and (self.clock() - stable_since) * 1000 >= quiet_ms
+                prev = cur
+        reference = self._last_input_frame
+        if reference is None or reference.epoch != epoch:
+            reference = self._current_frame(adapter, gen, epoch)
+        while True:
+            if self._cancel.is_set():
+                raise HostError(409, "STOPPED")
+            cur = self._current_frame(adapter, gen, epoch)
+            if not (cur.number is not None
+                    and cur.number == reference.number):
+                with self._timed("decode"):
+                    if reference.diff_fraction(cur) > 0.001:
+                        return True
+            now = self.clock()
+            if now >= end:
+                return False
+            self._wait_slice(adapter, cur.number,
+                             min(250.0, (end - now) * 1000), gen)
 
     # -- owner live view ---------------------------------------------------------
     def live_frame(self):
         """JPEG frame, try-lock: viewing never delays input or STOP.
-        STOP mid-capture/encode drops the frame and does not resurrect
-        the view for a dead lease (review B2)."""
+        If the op lock is taken, serve the stored frame instead of
+        BUSY (U4, probe C) -- the owner watching must not block the
+        agent, and the agent must not block the owner. STOP
+        mid-capture/encode drops the frame and does not resurrect the
+        view for a dead lease (review B2)."""
         self._require_enabled()
         lease = self.gw.leases.get("host")
         sess = self.gw.sessions.get("host")
         gen, adapter = self._gen, self._adapter
         if lease is None or sess["state"] != "READY" or adapter is None:
             raise HostError(409, "NO_ACTIVE_SESSION")
-        if not self._acquire_op_lock():
-            raise HostError(409, "BUSY")
-        try:
-            data = self._capture(adapter, gen)
-        finally:
-            self._op_lock.release()
+        if self._acquire_op_lock():
+            try:
+                data = self._current_frame(adapter, gen,
+                                           sess["epoch"]).png
+            finally:
+                self._op_lock.release()
+        else:
+            stored = self.frames.peek()
+            if stored is None or stored.epoch != sess["epoch"]:
+                raise HostError(409, "BUSY")
+            data = stored.png
         try:
             from desklib.imaging import ImagingUnavailable, jpeg_frame
         except ImportError as e:
