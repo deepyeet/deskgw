@@ -22,6 +22,7 @@ class X11LiveTest(unittest.TestCase):
              "-nolisten", "tcp", "-auth", cls.auth],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cls.env = dict(env, DISPLAY=cls.DISPLAY)
+        os.environ["XAUTHORITY"] = cls.auth
         for _ in range(100):
             try:
                 from Xlib import display as xdisplay
