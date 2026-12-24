@@ -268,10 +268,19 @@ class SshTransport:
     _PATH_RE = re.compile(r"/v1/[A-Za-z0-9/_-]+")
     _REPEATABLE_PATHS = ("/v1/host/ack",)
 
-    def __init__(self, dest="muse-vm", state_dir=None, runner=None):
+    def __init__(self, dest="muse-vm", state_dir=None, runner=None,
+                 ssh_config=None):
         self.dest = dest
         self.state_dir = state_dir
         self._runner = runner or subprocess.run
+        # Muse VM: ssh resolves ~ from passwd (/root), ignoring the
+        # durable /home/hatch/.ssh/config with the muse-vm stanza and
+        # tunnel ProxyCommand (observed live: exit 255). Pin -F to
+        # $HOME/.ssh/config when it exists.
+        if ssh_config is None:
+            cand = os.path.expanduser("~/.ssh/config")
+            ssh_config = cand if os.path.exists(cand) else ""
+        self.ssh_config = ssh_config
 
     def close(self):
         pass
@@ -300,9 +309,12 @@ class SshTransport:
             "-X %s -H Expect: -H Content-Type:application/json%s "
             "--data-binary @- http://desktop%s"
             % (n, method, accept, path))
-        argv = ["ssh", "-T", "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=15",
-                "-o", "ControlMaster=auto"]
+        argv = ["ssh", "-T"]
+        if self.ssh_config:
+            argv += ["-F", self.ssh_config]
+        argv += ["-o", "BatchMode=yes",
+                 "-o", "ConnectTimeout=15",
+                 "-o", "ControlMaster=auto"]
         if self.state_dir:
             argv += ["-o",
                      f"ControlPath={self.state_dir}/cm-%C",
@@ -315,12 +327,18 @@ class SshTransport:
         argv = self._argv(method, path, headers, timeout)
         data = json.dumps(body).encode() if body is not None else b"{}"
         repeatable = method == "GET" or path in self._REPEATABLE_PATHS
+        # The ssh config's ProxyCommand reads tunnel_proxy (tailnet
+        # tunnel on port 3130, same derivation as tailnet-ssh).
+        env = dict(os.environ)
+        if not env.get("tunnel_proxy") and env.get("HTTPS_PROXY"):
+            env["tunnel_proxy"] = \
+                env["HTTPS_PROXY"].rsplit(":", 1)[0] + ":3130"
         t0 = time.monotonic()
         for attempt in range(2 if repeatable else 1):
             try:
                 proc = self._runner(argv, input=data,
                                     capture_output=True,
-                                    timeout=timeout + 30)
+                                    timeout=timeout + 30, env=env)
             except Exception as e:
                 if attempt == 0 and repeatable:
                     continue

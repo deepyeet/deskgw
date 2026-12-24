@@ -1149,14 +1149,21 @@ class D4TargetTest(unittest.TestCase):
             returncode = 0
             stdout = b"HTTP/1.1 200 OK\r\nContent-Type: " \
                      b"application/json\r\n\r\n{}"
-        def runner(argv, input=None, capture_output=None, timeout=None):
-            seen["argv"] = argv; seen["input"] = input
+        def runner(argv, input=None, capture_output=None, timeout=None, env=None):
+            seen["argv"] = argv; seen["input"] = input; seen["env"] = env
             return Proc()
         status, headers, raw, _dt = self.ssh(runner)(
             "POST", "/v1/host/batch", {"ops": []}, timeout=65,
             headers={"Accept": "image/jpeg"})
         self.assertEqual(status, 200)
-        self.assertEqual(seen["argv"][:3], ["ssh", "-T", "-o"])
+        self.assertEqual(seen["argv"][:2], ["ssh", "-T"])
+        # -F pinned when ~/.ssh/config exists (Muse VM passwd-home trap)
+        import os
+        if os.path.exists(os.path.expanduser("~/.ssh/config")):
+            self.assertEqual(seen["argv"][2], "-F")
+        if seen["env"] and seen["env"].get("HTTPS_PROXY"):
+            self.assertTrue(
+                seen["env"]["tunnel_proxy"].endswith(":3130"))
         self.assertIn("ControlPath=/tmp/deskgw-1/cm-%C", seen["argv"])
         self.assertEqual(seen["argv"][-2], "muse-vm")
         remote = seen["argv"][-1]
@@ -1174,7 +1181,7 @@ class D4TargetTest(unittest.TestCase):
         class Proc:
             returncode = 0
             stdout = b"HTTP/1.1 200 OK\r\n\r\n{}"
-        def runner(argv, input=None, capture_output=None, timeout=None):
+        def runner(argv, input=None, capture_output=None, timeout=None, env=None):
             seen["argv"] = argv
             return Proc()
         status, _h, _r, _dt = self.ssh(runner)(
