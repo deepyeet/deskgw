@@ -328,3 +328,72 @@ func TestTestScopeBindingAndStartTest(t *testing.T) {
 		t.Fatalf("start-test caller field %d", code)
 	}
 }
+
+func TestOpaqueIDsReceiptLifecycleAndAuthFraming(t *testing.T) {
+	// U12: plan/receipt ids are 128-bit random, receipts restore
+	// once, bare-token auth and oversize bodies are refused.
+	f := newFixture(t)
+	now := time.Now().Unix()
+	ids := map[string]bool{}
+	var receiptID string
+	for i := 0; i < 3; i++ {
+		code, out := f.post("develop-plan",
+			[]byte(`{"photo_id":"123","settings":{"Exposure":0.5}}`),
+			"bearer", "")
+		if code != 200 {
+			t.Fatalf("plan %d %v", code, out)
+		}
+		pid, _ := out["plan_id"].(string)
+		if len(pid) != len("plan-")+32 || ids[pid] {
+			t.Fatalf("plan id not opaque/unique: %q", pid)
+		}
+		ids[pid] = true
+		body := []byte(fmt.Sprintf(`{"plan_id":%q}`, pid))
+		g := f.grant("develop-apply", body,
+			fmt.Sprintf("%032x", 0x100+i), now, now+60)
+		code, out = f.post("develop-apply", body, "bearer", g)
+		if code != 200 {
+			t.Fatalf("apply %d %v", code, out)
+		}
+		rid, _ := out["receipt_id"].(string)
+		if len(rid) != len("receipt-")+32 || ids[rid] {
+			t.Fatalf("receipt id not opaque/unique: %q", rid)
+		}
+		ids[rid] = true
+		receiptID = rid
+	}
+	// Sequential guesses do not restore.
+	for i, guess := range []string{"receipt-1", "receipt-2", "plan-1"} {
+		ub := []byte(fmt.Sprintf(`{"receipt_id":%q}`, guess))
+		ug := f.grant("restore", ub, fmt.Sprintf("%032x", 0x200+i), now, now+60)
+		if code, _ := f.post("restore", ub, "bearer", ug); code != 404 {
+			t.Fatalf("guessed receipt %s: %d", guess, code)
+		}
+	}
+	// Real receipt restores exactly once.
+	rbody := []byte(fmt.Sprintf(`{"receipt_id":%q}`, receiptID))
+	rg := f.grant("restore", rbody, fmt.Sprintf("%032x", 0x300), now, now+60)
+	if code, _ := f.post("restore", rbody, "bearer", rg); code != 200 {
+		t.Fatalf("restore %d", code)
+	}
+	rg = f.grant("restore", rbody, fmt.Sprintf("%032x", 0x301), now, now+60)
+	if code, _ := f.post("restore", rbody, "bearer", rg); code != 404 {
+		t.Fatalf("second restore %d, want 404 (consumed)", code)
+	}
+	// Bare token (no Bearer scheme) must not authenticate.
+	req, _ := http.NewRequest("POST", f.srv.URL+"/v1/lr/status", nil)
+	req.Header.Set("Authorization", "bearer")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("bare token auth %d, want 401", resp.StatusCode)
+	}
+	// Oversize body refused, not truncated.
+	big := []byte(`{"query":"` + strings.Repeat("x", 1<<20) + `"}`)
+	if code, _ := f.post("search", big, "bearer", ""); code != 413 {
+		t.Fatalf("oversize body %d, want 413", code)
+	}
+}

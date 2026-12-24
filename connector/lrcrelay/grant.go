@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -52,7 +53,8 @@ func (g *grantVerifier) verify(header, op string, body []byte) (string, error) {
 		return "", errGrant
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || !ed25519.Verify(g.pub, []byte("lrcrelay-grant-v1."+parts[0]), sig) {
+	if err != nil || len(sig) != ed25519.SignatureSize ||
+		!ed25519.Verify(g.pub, []byte("lrcrelay-grant-v1."+parts[0]), sig) {
 		return "", errGrant
 	}
 	var p grantPayload
@@ -64,7 +66,8 @@ func (g *grantVerifier) verify(header, op string, body []byte) (string, error) {
 	sum := sha256.Sum256(body)
 	nonceBytes, nerr := hex.DecodeString(p.Nonce)
 	if p.V != 1 || (p.Scope != "lr-write" && p.Scope != "lr-write-test") || p.Op != op ||
-		p.BodySHA256 != hex.EncodeToString(sum[:]) ||
+		subtle.ConstantTimeCompare([]byte(p.BodySHA256),
+			[]byte(hex.EncodeToString(sum[:]))) != 1 ||
 		nerr != nil || len(nonceBytes) != 16 || strings.ToLower(p.Nonce) != p.Nonce {
 		return "", errGrant
 	}

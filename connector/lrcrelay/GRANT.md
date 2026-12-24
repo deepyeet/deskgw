@@ -43,6 +43,15 @@ nonce not recorded (except replay, which is already recorded).
   (`LRCRELAY_REAL_CATALOGS`; legacy `LRCRELAY_CATALOGS` counts as real).
   Also accepted on test catalog.
 - Plans/receipts are bound to the catalog they were created on.
+- Plan/receipt ids are 128-bit `crypto/rand` (`plan-<32hex>`,
+  `receipt-<32hex>`), never sequential (U12): guessing an id plus a
+  leased grant must not reach another snapshot. Plans expire in
+  10m, receipts in 8h (max lr-write lease); both maps are capped
+  at 256 with expired entries pruned. A receipt restores once
+  (claimed atomically, put back only on plugin failure, consumed
+  on success). No snapshot from apply means `receipt_id: null`.
+- Relay bearer auth requires the exact `Bearer ` scheme; request
+  bodies over 1MiB are refused (413), never truncated.
 - `start-test`: fixed configured `LRCRELAY_LIGHTROOM_EXE` +
   `LRCRELAY_TEST_CATALOG`, empty body only, refuses (409) if Lightroom
   already running, never closes/switches catalogs.

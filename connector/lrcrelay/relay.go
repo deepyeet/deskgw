@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -44,6 +45,27 @@ type plan struct {
 type receipt struct {
 	snapshot string
 	catalog  string
+	expires  time.Time
+}
+
+// Plan/receipt bounds (U12): ids are 128-bit crypto/rand, never
+// sequential -- a guessed receipt id plus a leased grant must not
+// restore someone else's snapshot. Maps are capped and expired
+// entries pruned so bearer-only plan creation cannot grow memory
+// without bound. Receipts live as long as a max lr-write lease.
+const (
+	maxPlans    = 256
+	maxReceipts = 256
+	receiptTTL  = 8 * time.Hour
+	planTTL     = 10 * time.Minute
+)
+
+func newOpaqueID(prefix string) (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(b[:]), nil
 }
 
 type relay struct {
@@ -60,12 +82,26 @@ type relay struct {
 	mu           sync.Mutex
 	plans        map[string]*plan
 	receipts     map[string]receipt // receiptID -> snapshot recorded by relay
-	seq          int
 	now          func() time.Time
 }
 
 func normalizePath(p string) string {
 	return strings.ToLower(filepath.Clean(strings.ReplaceAll(p, "/", `\`)))
+}
+
+// pruneLocked drops expired plans/receipts. Caller holds r.mu.
+func (r *relay) pruneLocked() {
+	now := r.now()
+	for id, p := range r.plans {
+		if now.After(p.expires) {
+			delete(r.plans, id)
+		}
+	}
+	for id, rec := range r.receipts {
+		if now.After(rec.expires) {
+			delete(r.receipts, id)
+		}
+	}
 }
 
 // checkCatalog returns plugin info and catalog kind: "test" or "real".
@@ -113,15 +149,26 @@ func (r *relay) handle(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, 404, map[string]string{"error": "UNKNOWN_OP"})
 		return
 	}
-	auth := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+	// Exact "Bearer " scheme (U12): a bare token with no scheme
+	// must not authenticate.
+	authHeader := req.Header.Get("Authorization")
+	auth, hasScheme := strings.CutPrefix(authHeader, "Bearer ")
 	sum := sha256.Sum256([]byte(auth))
-	if auth == "" || subtle.ConstantTimeCompare(sum[:], r.bearerHash[:]) != 1 {
+	if !hasScheme || auth == "" ||
+		subtle.ConstantTimeCompare(sum[:], r.bearerHash[:]) != 1 {
 		writeJSON(w, 401, map[string]string{"error": "UNAUTHORIZED"})
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
+	// Read one byte past the cap so an oversize body is refused
+	// outright, never silently truncated into a grant-hash/JSON
+	// mismatch (or a valid prefix with trailing junk dropped).
+	body, err := io.ReadAll(io.LimitReader(req.Body, (1<<20)+1))
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": "BAD_BODY"})
+		return
+	}
+	if len(body) > 1<<20 {
+		writeJSON(w, 413, map[string]string{"error": "BODY_TOO_LARGE"})
 		return
 	}
 	var in map[string]any
@@ -226,10 +273,23 @@ func (r *relay) dispatch(ctx context.Context, op string, in, info map[string]any
 			Revision string `json:"revision"`
 		}
 		json.Unmarshal(raw, &res)
+		pid, err := newOpaqueID("plan-")
+		if err != nil {
+			return nil, 500, "ID_GENERATION_FAILED"
+		}
 		r.mu.Lock()
-		r.seq++
-		pid := fmt.Sprintf("plan-%d", r.seq)
-		r.plans[pid] = &plan{id, settings, res.Revision, r.now().Add(10 * time.Minute), normalizePath(fmt.Sprint(info["catalog_path"]))}
+		r.pruneLocked()
+		if len(r.plans) >= maxPlans {
+			r.mu.Unlock()
+			return nil, 409, "PLAN_LIMIT"
+		}
+		for r.plans[pid] != nil { // collision: regenerate, never reuse
+			if pid, err = newOpaqueID("plan-"); err != nil {
+				r.mu.Unlock()
+				return nil, 500, "ID_GENERATION_FAILED"
+			}
+		}
+		r.plans[pid] = &plan{id, settings, res.Revision, r.now().Add(planTTL), normalizePath(fmt.Sprint(info["catalog_path"]))}
 		r.mu.Unlock()
 		return map[string]any{"plan_id": pid, "revision": res.Revision}, 200, ""
 	case "develop-apply":
@@ -257,18 +317,57 @@ func (r *relay) dispatch(ctx context.Context, op string, in, info map[string]any
 			SnapshotID string `json:"snapshot_id"`
 		}
 		json.Unmarshal(raw, &res)
-		r.mu.Lock()
-		r.seq++
-		rid := fmt.Sprintf("receipt-%d", r.seq)
+		// No snapshot: no receipt (receipt_id null), never an id
+		// that restore would 404. Id generation failure after a
+		// successful apply likewise yields null, not an error that
+		// invites re-applying.
+		var rid any
 		if res.SnapshotID != "" {
-			r.receipts[rid] = receipt{res.SnapshotID, normalizePath(fmt.Sprint(info["catalog_path"]))}
+			if id, err := newOpaqueID("receipt-"); err == nil {
+				r.mu.Lock()
+				r.pruneLocked()
+				for len(r.receipts) >= maxReceipts {
+					// Evict earliest-expiring to stay bounded.
+					oldest, oldestExpires := "", time.Time{}
+					for k, rec := range r.receipts {
+						if oldest == "" || rec.expires.Before(oldestExpires) {
+							oldest, oldestExpires = k, rec.expires
+						}
+					}
+					delete(r.receipts, oldest)
+				}
+				for {
+					if _, taken := r.receipts[id]; !taken {
+						break
+					}
+					if id, err = newOpaqueID("receipt-"); err != nil {
+						break
+					}
+				}
+				if err == nil {
+					r.receipts[id] = receipt{res.SnapshotID,
+						normalizePath(fmt.Sprint(info["catalog_path"])),
+						r.now().Add(receiptTTL)}
+					rid = id
+				}
+				r.mu.Unlock()
+			}
 		}
-		r.mu.Unlock()
 		return map[string]any{"receipt_id": rid, "revision": res.Revision}, 200, ""
 	case "restore":
 		rid, _ := in["receipt_id"].(string)
+		// Claim atomically (U12): a receipt restores once, and two
+		// concurrent restores cannot both apply the snapshot. On
+		// plugin failure the receipt is put back for a retry; on
+		// success it stays consumed.
 		r.mu.Lock()
-		rec := r.receipts[rid]
+		r.pruneLocked()
+		rec, ok := r.receipts[rid]
+		if ok && rec.catalog == normalizePath(fmt.Sprint(info["catalog_path"])) {
+			delete(r.receipts, rid)
+		} else {
+			ok = false
+		}
 		r.mu.Unlock()
 		if rec.snapshot == "" {
 			return nil, 404, "UNKNOWN_RECEIPT"
@@ -276,10 +375,22 @@ func (r *relay) dispatch(ctx context.Context, op string, in, info map[string]any
 		if rec.catalog != normalizePath(fmt.Sprint(info["catalog_path"])) {
 			return nil, 409, "CATALOG_CHANGED"
 		}
+		if !ok {
+			return nil, 404, "UNKNOWN_RECEIPT"
+		}
 		snap := rec.snapshot
 		raw, err := r.plugin.call(ctx, "apply_develop_snapshot", map[string]any{"snapshot_id": snap}, 120*time.Second, true)
-		if errors.Is(err, errOutcomeUnknown) {
-			return nil, 504, "OUTCOME_UNKNOWN"
+		if err != nil {
+			r.mu.Lock()
+			if r.now().Before(rec.expires) {
+				if _, taken := r.receipts[rid]; !taken {
+					r.receipts[rid] = rec
+				}
+			}
+			r.mu.Unlock()
+			if errors.Is(err, errOutcomeUnknown) {
+				return nil, 504, "OUTCOME_UNKNOWN"
+			}
 		}
 		return rawJSON(raw, err)
 	case "export":
