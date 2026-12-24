@@ -100,11 +100,17 @@ class FakeAdapter:
     def move(self, x, y):
         self._input(("move", x, y))
 
-    def click(self, x, y, button="left", count=1):
-        self._input(("click", x, y, button, count))
+    def click(self, x, y, button="left", count=1, mods=()):
+        call = ("click", x, y, button, count)
+        if mods:
+            call += (tuple(mods),)
+        self._input(call)
 
-    def drag(self, x, y, x2, y2):
-        self._input(("drag", x, y, x2, y2))
+    def drag(self, x, y, x2, y2, mods=(), steps=10):
+        call = ("drag", x, y, x2, y2)
+        if mods or steps != 10:
+            call += (tuple(mods), steps)
+        self._input(call)
 
     def scroll(self, x, y, dx, dy):
         self._input(("scroll", x, y, dx, dy))
@@ -458,7 +464,7 @@ class TestRefusedInputU1(unittest.TestCase):
     def test_bad_ops_bad_batch_zero_input_lease_kept(self):
         bad_ops = [
             {"op": "key", "chord": "escape"},
-            {"op": "key", "chord": "f5"},
+            {"op": "key", "chord": "alt+f4"},
             {"op": "key", "chord": "foo"},
             {"op": "key", "chord": "ctrl+alt+delete"},
             {"op": "key", "chord": "delete+alt+ctrl"},
@@ -508,7 +514,7 @@ class TestRefusedInputU1(unittest.TestCase):
         state = {"corrupt": False}
         orig_click = adapter.click
 
-        def click(x, y, button="left", count=1):
+        def click(x, y, button="left", count=1, **kw):
             orig_click(x, y, button, count)  # bumps frame number
             state["corrupt"] = True
 
@@ -562,7 +568,7 @@ class TestRefusedInputU1(unittest.TestCase):
         gw, svc, adapters, _ = self._control()
         shot = svc.screenshot()
 
-        def refused(x, y, button="left", count=1):
+        def refused(x, y, button="left", count=1, **kw):
             adapters[0].sent = True
             raise InputNotSent("daemon refused input")
         adapters[0].click = refused
@@ -682,6 +688,138 @@ class TestRefusedInputU1(unittest.TestCase):
         out = json.loads(body)
         self.assertEqual(out["error"], "LEASE_REQUIRED")
         self.assertNotIn("detail", out)
+
+
+class TestInputVocabU8(unittest.TestCase):
+    """U8: required+optional field sets, mods/steps pass-through,
+    expect against a cached shot (EXPECT_FAILED keeps the lease and
+    sends nothing further)."""
+
+    def _control(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc, mode="control")
+        return gw, svc, adapters, clock
+
+    def test_schema_unknown_optional_and_bad_values_zero_input(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        bad_ops = [
+            {"op": "click", "x": 1, "y": 1, "button": "left",
+             "count": 1, "foo": 1},
+            {"op": "click", "x": 1, "y": 1, "button": "left",
+             "count": 1, "mods": ["ctrl", "ctrl"]},
+            {"op": "click", "x": 1, "y": 1, "button": "left",
+             "count": 1, "mods": ["win"]},
+            {"op": "drag", "x": 1, "y": 1, "x2": 2, "y2": 2, "steps": 0},
+            {"op": "drag", "x": 1, "y": 1, "x2": 2, "y2": 2, "steps": 51},
+            {"op": "expect", "x": 0, "y": 0, "h": 10,
+             "max_diff_pct": 1, "timeout_ms": 1000},
+            {"op": "expect", "x": 300, "y": 0, "w": 21, "h": 10,
+             "max_diff_pct": 1, "timeout_ms": 1000},
+            {"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+             "max_diff_pct": 101, "timeout_ms": 1000},
+            {"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+             "max_diff_pct": float("nan"), "timeout_ms": 1000},
+            {"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+             "max_diff_pct": 1, "timeout_ms": 1000, "shot": "nope"},
+            {"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+             "max_diff_pct": 1, "timeout_ms": 1000, "foo": 1},
+        ]
+        for op in bad_ops:
+            with self.assertRaises(HostError, msg=str(op)) as cm:
+                svc.batch({"base_shot": shot.shot_id, "ops": [op]})
+            self.assertEqual(cm.exception.code, "BAD_BATCH", str(op))
+        inputs = [c for c in adapters[0].calls
+                  if c[0] in ("click", "drag", "move", "key", "type")]
+        self.assertEqual(inputs, [])
+        self.assertTrue(gw.leases.active("host"))
+
+    def test_mods_steps_pass_through(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "click", "x": 10, "y": 10, "button": "left",
+             "count": 1, "mods": ["ctrl"]},
+            {"op": "drag", "x": 10, "y": 10, "x2": 50, "y2": 50,
+             "mods": ["shift"], "steps": 5},
+            {"op": "key", "chord": "f5"}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (3, None))
+        self.assertIn(("click", 10, 10, "left", 1, ("ctrl",)),
+                      adapters[0].calls)
+        self.assertIn(("drag", 10, 10, 50, 50, ("shift",), 5),
+                      adapters[0].calls)
+
+    def test_expect_immediate_and_region_reference_offset(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "expect", "x": 0, "y": 0, "w": W, "h": H,
+             "max_diff_pct": 0, "timeout_ms": 1000}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+        # Region reference: expect region inside it, offset-adjusted.
+        region = svc.screenshot(region=[10, 10, 64, 48])
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "expect", "x": 20, "y": 20, "w": 32, "h": 24,
+             "shot": region.shot_id, "max_diff_pct": 0,
+             "timeout_ms": 1000}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+        # Expect region outside the reference region: EXPECT_FAILED.
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "expect", "x": 200, "y": 20, "w": 32, "h": 24,
+             "shot": region.shot_id, "max_diff_pct": 0,
+             "timeout_ms": 1000}]})
+        self.assertEqual((out["completed_ops"], out["error"]),
+                         (0, "EXPECT_FAILED"))
+        self.assertTrue(gw.leases.active("host"))
+
+    def test_expect_success_after_change_and_timeout_keeps_lease(self):
+        gw, svc, adapters, _ = self._control()
+        base = svc.screenshot()  # blue
+        adapters[0].change_screen((255, 255, 255))
+        white = svc.screenshot()
+        adapters[0].change_screen((64, 128, 192))
+        orig_click = adapters[0].click
+
+        def click(x, y, button="left", count=1, **kw):
+            orig_click(x, y, button, count, **kw)
+            adapters[0].color = (255, 255, 255)
+        adapters[0].click = click
+        out = svc.batch({"base_shot": base.shot_id, "ops": [
+            {"op": "click", "x": 10, "y": 10, "button": "left",
+             "count": 1},
+            {"op": "expect", "x": 0, "y": 0, "w": W, "h": H,
+             "shot": white.shot_id, "max_diff_pct": 0,
+             "timeout_ms": 1000}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (2, None))
+        # Now white vs blue base: expect fails, later op not sent.
+        out = svc.batch({"base_shot": white.shot_id, "ops": [
+            {"op": "expect", "x": 0, "y": 0, "w": W, "h": H,
+             "shot": base.shot_id, "max_diff_pct": 0,
+             "timeout_ms": 1000},
+            {"op": "move", "x": 1, "y": 1}]})
+        self.assertEqual((out["completed_ops"], out["error"]),
+                         (0, "EXPECT_FAILED"))
+        self.assertTrue(gw.leases.active("host"))
+        self.assertEqual(gw.sessions.get("host")["state"], "READY")
+        moves = [c for c in adapters[0].calls if c[0] == "move"]
+        self.assertEqual(moves, [])
+
+    def test_expect_missing_and_wrong_epoch_shot(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        missing = "s_host_" + "0" * 32
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+             "shot": missing, "max_diff_pct": 0, "timeout_ms": 1000}]})
+        self.assertEqual(out["error"], "EXPECT_FAILED")
+        epoch = gw.sessions.get("host")["epoch"]
+        stale = svc.cache.put(png(), epoch + 99, None, W, H)
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+             "shot": stale.shot_id, "max_diff_pct": 0,
+             "timeout_ms": 1000}]})
+        self.assertEqual(out["error"], "EXPECT_FAILED")
+        self.assertTrue(gw.leases.active("host"))
 
 
 class TestHttpOwner(unittest.TestCase):
@@ -1625,7 +1763,7 @@ class TestFrameStoreU4(unittest.TestCase):
         shot = svc.screenshot()
         orig_click = adapters[0].click
 
-        def click(x, y, button="left", count=1):
+        def click(x, y, button="left", count=1, **kw):
             orig_click(x, y, button, count)
             adapters[0].color = (255, 255, 255)  # menu already open
         adapters[0].click = click
@@ -1867,7 +2005,7 @@ class TestFrameStoreU4(unittest.TestCase):
         orig_click = adapters[0].click
         state = {"white": False}
 
-        def click(x, y, button="left", count=1):
+        def click(x, y, button="left", count=1, **kw):
             orig_click(x, y, button, count)
             state["white"] = not state["white"]
             adapters[0].color = (255, 255, 255) if state["white"] \
@@ -1890,7 +2028,7 @@ class TestFrameStoreU4(unittest.TestCase):
         shot = svc.screenshot()
         orig_click = adapters[0].click
 
-        def click(x, y, button="left", count=1):
+        def click(x, y, button="left", count=1, **kw):
             orig_click(x, y, button, count)
             adapters[0].color = (255, 255, 255)
         adapters[0].click = click

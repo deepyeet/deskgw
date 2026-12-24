@@ -568,6 +568,47 @@ class HelperTest(unittest.TestCase):
         self.assertTrue(region["black_frame"])
 
 
+class U8VocabTest(unittest.TestCase):
+    """U8 helper parity: new keys, alt+f4 refused locally, mods/
+    steps/expect normalization, unknown optional fields refused."""
+    def test_normalize_u8_ops(self):
+        ops = deskgw.normalize_ops([
+            {"op": "click", "x": 1, "y": 2, "mods": ["ctrl", "shift"]},
+            {"op": "click", "x": 1, "y": 2, "mods": []},
+            {"op": "drag", "x": 1, "y": 2, "x2": 3, "y2": 4,
+             "mods": ["alt"], "steps": 5},
+            {"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10},
+            {"op": "key", "chord": "ctrl+f5"},
+            {"op": "key", "chord": "insert"},
+            {"op": "key", "chord": "shift+semicolon"}])
+        self.assertEqual(ops[0]["mods"], ["ctrl", "shift"])
+        self.assertNotIn("mods", ops[1])  # empty dropped
+        self.assertEqual((ops[2]["mods"], ops[2]["steps"]),
+                         (["alt"], 5))
+        self.assertEqual((ops[3]["max_diff_pct"], ops[3]["timeout_ms"]),
+                         (1, 5000))
+    def test_normalize_u8_refusals(self):
+        bad = [
+            [{"op": "key", "chord": "alt+f4"}],
+            [{"op": "key", "chord": "win+r"}],
+            [{"op": "click", "x": 1, "y": 1, "mods": ["ctrl", "ctrl"]}],
+            [{"op": "click", "x": 1, "y": 1, "mods": ["win"]}],
+            [{"op": "click", "x": 1, "y": 1, "foo": 1}],
+            [{"op": "drag", "x": 1, "y": 1, "x2": 2, "y2": 2,
+              "steps": 51}],
+            [{"op": "expect", "x": 1590, "y": 0, "w": 20, "h": 10}],
+            [{"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+              "max_diff_pct": 101}],
+            [{"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+              "shot": "nope"}],
+            [{"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+              "foo": 1}],
+        ]
+        for ops in bad:
+            with self.assertRaises(HelperError, msg=str(ops)):
+                deskgw.normalize_ops(ops)
+
+
 class U3ReviewFixesTest(unittest.TestCase):
     setUp = HelperTest.setUp
     make_helper = HelperTest.make_helper

@@ -221,7 +221,7 @@ class SentAndValidationU1Tests(unittest.TestCase):
         return a,stub.calls
     def test_refused_ops_spawn_nothing_and_sent_stays_false(self):
         a,calls=self._adapter()
-        for fn in (lambda:a.key("escape"),lambda:a.key("f5"),
+        for fn in (lambda:a.key("escape"),lambda:a.key("alt+f4"),
                    lambda:a.key("foo"),lambda:a.key("ctrl+alt+delete"),
                    lambda:a.type_text("a"*100+"\x1b"),
                    lambda:a.type_text("\ud800"),
@@ -396,6 +396,123 @@ class FrameNumberU4Tests(unittest.TestCase):
         stub.errors["wait_frame"]=RpcError(
             "Unavailable","frame wait timed out at frame 6")
         self.assertIsNone(a.wait_frame_after(6,250))
+
+class InputVocabU8Tests(unittest.TestCase):
+    """U8: f1-f12/punctuation/insert keys, alt+f4 refused, click/drag
+    mods held and always released, stepped drag, type Enter/Tab."""
+    def test_new_keys_scancodes_and_guards(self):
+        a,stub=rpc_adapter(profile="vm")
+        want={"f1":0x3B,"f5":0x3F,"f10":0x44,"f11":0x57,"f12":0x58,
+              "minus":0x0C,"equals":0x0D,"lbracket":0x1A,
+              "rbracket":0x1B,"semicolon":0x27,"quote":0x28,
+              "backtick":0x29,"backslash":0x2B,"comma":0x33,
+              "period":0x34,"slash":0x35,"insert":0xE052}
+        for key,code in want.items():
+            stub.calls.clear(); a.key(key)
+            self.assertEqual(stub.calls[0][1][0],
+                [("scancode",code,True),("scancode",code,False)],key)
+        stub.calls.clear()
+        for chord in ("alt+f4","f4+alt","win+r","meta","super"):
+            with self.assertRaises(PolicyError,msg=chord): a.key(chord)
+        self.assertEqual(stub.calls,[])  # zero input
+        limited,stub=rpc_adapter()  # host limited default
+        with self.assertRaises(PolicyError): limited.key("f5")
+        with self.assertRaises(PolicyError):
+            limited.click(1,1,mods=["ctrl"])
+        self.assertEqual(stub.calls,[])
+    def test_mods_click_sequence_and_release_after_failure(self):
+        a,stub=rpc_adapter(profile="vm")
+        a.click(10,20,mods=["ctrl","shift"])
+        self.assertEqual([c[0] for c in stub.calls],
+            ["mouse_move","key_batch","mouse_button","mouse_button",
+             "key_batch"])
+        self.assertEqual(stub.calls[1][1][0],
+            [("scancode",0x1D,True),("scancode",0x2A,True)])
+        self.assertEqual(stub.calls[4][1][0],
+            [("scancode",0x2A,False),("scancode",0x1D,False)])
+        # Button press fails outcome-unknown: button and mods released.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["mouse_button"]=[
+            RpcTransportError("broken",sent=True),None]
+        with self.assertRaises(AdapterError):
+            a.click(10,20,mods=["ctrl"])
+        self.assertEqual([c[0] for c in stub.calls],
+            ["mouse_move","key_batch","mouse_button","mouse_button",
+             "key_batch"])
+        self.assertEqual(stub.calls[-1][1][0],
+            [("scancode",0x1D,False)])
+        # Typed mod-press refusal: nothing pressed, no release sent.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["key_batch"]=RpcError(
+            "Unavailable","session input channel is full")
+        with self.assertRaises(InputNotSent):
+            a.click(10,20,mods=["ctrl"])
+        self.assertEqual([c[0] for c in stub.calls],
+                         ["mouse_move","key_batch"])
+    def test_mods_released_after_stop(self):
+        a,stub=rpc_adapter(profile="vm")
+        orig=stub.mouse_button
+        def stop_then_fail(button,pressed,timeout_s=None):
+            if pressed:
+                stub.calls.append(("mouse_button",(button,pressed),{}))
+                a.cancel_current()  # STOP lands mid-click
+                raise RpcTransportError("socket shut down",sent=True)
+            return orig(button,pressed,timeout_s)
+        stub.mouse_button=stop_then_fail
+        with self.assertRaises(AdapterError):
+            a.click(10,20,mods=["alt"])
+        # Releases bypass the cancel latch: button up, then alt up.
+        self.assertEqual(stub.calls[-2][1],("left",False))
+        self.assertEqual(stub.calls[-1][0],"key_batch")
+        self.assertEqual(stub.calls[-1][1][0],
+            [("scancode",0x38,False)])
+    def test_drag_steps_interpolation(self):
+        a,stub=rpc_adapter(profile="vm")
+        a.drag(0,0,100,50,steps=1)
+        moves=[c[1] for c in stub.calls if c[0]=="mouse_move"]
+        self.assertEqual(moves,[(0,0),(100,50)])
+        a,stub=rpc_adapter(profile="vm")
+        a.drag(0,0,100,50)  # default 10 steps
+        moves=[c[1] for c in stub.calls if c[0]=="mouse_move"]
+        self.assertEqual(len(moves),11)
+        self.assertEqual(moves[1],(10,5))
+        self.assertEqual(moves[-1],(100,50))
+        for bad in (0,51,True,"5"):
+            with self.assertRaises(PolicyError): a.drag(0,0,1,1,steps=bad)
+        with self.assertRaises(PolicyError):
+            a.drag(0,0,1,1,mods=["ctrl","ctrl"])
+        with self.assertRaises(PolicyError):
+            a.click(1,1,mods=["win"])
+    def test_type_enter_tab_segmentation(self):
+        a,stub=rpc_adapter(profile="vm")
+        a.type_text("a\nb\tc\r\nd\re")
+        kinds=[(c[0],c[1]) for c in stub.calls]
+        self.assertEqual(kinds,[
+            ("unicode_text",("a",)),
+            ("key_batch",([("scancode",0x1C,True),
+                           ("scancode",0x1C,False)],)),
+            ("unicode_text",("b",)),
+            ("key_batch",([("scancode",0x0F,True),
+                           ("scancode",0x0F,False)],)),
+            ("unicode_text",("c",)),
+            ("key_batch",([("scancode",0x1C,True),
+                           ("scancode",0x1C,False)],)),  # CRLF: one Enter
+            ("unicode_text",("d",)),
+            ("key_batch",([("scancode",0x1C,True),
+                           ("scancode",0x1C,False)],)),  # lone CR
+            ("unicode_text",("e",))])
+        # Partial count spans segments in original characters.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["key_batch"]=RpcError(
+            "Unavailable","session input channel is full")
+        with self.assertRaises(TypePartial) as cm:
+            a.type_text("ab\ncd")
+        self.assertEqual(cm.exception.typed_chars,2)
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["key_batch"]=RpcError(
+            "Unavailable","session input channel is full")
+        with self.assertRaises(InputNotSent):
+            a.type_text("\nabc")
 
 class FakeIntegrationTests(unittest.TestCase):
     def setUp(self):

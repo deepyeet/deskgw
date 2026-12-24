@@ -124,11 +124,22 @@ all output is one JSON object; exit nonzero on error.
   PNG, no capture, base unchanged; on api 1 use `aim`.
 - `batch --ops '[{...}]'` or `--ops-file FILE [--base-shot ID] [--out
   /tmp/...] [--settle-ms N]` — ops: `move/click/drag/scroll/type/key/
-  wait_change/wait_stable`. Click `button`/`count`, scroll `dx`/`dy`, and
-  wait timeouts default when omitted. Prints `completed_ops`/`error`/
-  `op_index`/`op_ms`/`shot_id`/`path` plus per-stage timings. Prefer
-  `--ops-file` for typed text (argv is visible in `ps`).
-- `click X Y`, `key CHORD`, `type TEXT` — one-op batch conveniences on the
+  wait_change/wait_stable/expect` (U8). Click `button`/`count`, scroll
+  `dx`/`dy`, and wait timeouts default when omitted. Click/drag accept
+  `mods` (unique subset of ctrl/shift/alt, held during the op, always
+  released); drag accepts `steps` 1..50 (default 10 interpolated
+  moves); `type` sends `\n` as Enter and `\t` as Tab. Keys include
+  f1-f12, minus/equals/lbracket/rbracket/semicolon/quote/backtick/
+  backslash/comma/period/slash, insert; `alt+f4` and win are refused.
+  `expect {x,y,w,h,shot?,max_diff_pct=1,timeout_ms=5000}` waits until
+  that full-frame region matches the cached shot (default base) within
+  max_diff_pct, else stops with `EXPECT_FAILED` (nothing further sent,
+  lease kept). Unknown op fields are refused locally. Prints
+  `completed_ops`/`error`/`op_index`/`op_ms`/`shot_id`/`path` plus
+  per-stage timings. Prefer `--ops-file` for typed text (argv is
+  visible in `ps`).
+- `click X Y [--mods ctrl,shift]`, `key CHORD`, `type TEXT` — one-op
+  batch conveniences on the
   chained base (1 request on api>=2, 2 on api 1). Chords use `esc` not
   `escape` (alias accepted), e.g. `key ctrl+l`; invalid chords and control
   characters in typed text are rejected client-side before any input; the

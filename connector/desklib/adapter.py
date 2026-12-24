@@ -78,9 +78,14 @@ CONNECT_PROPERTIES = ("full address", "username", "domain", "desktopwidth",
     "camerastoredirect", "redirectlocation", "enablecredsspsupport")
 ALLOWED_KEYS = frozenset({"ctrl", "alt", "shift", "enter", "esc", "tab",
     "space", "backspace", "delete", "home", "end", "pageup", "pagedown",
-    "up", "down", "left", "right"}
+    "up", "down", "left", "right", "insert",
+    "minus", "equals", "lbracket", "rbracket", "semicolon", "quote",
+    "backtick", "backslash", "comma", "period", "slash"}
+    | {f"f{i}" for i in range(1, 13)}
     | {chr(c) for c in range(ord("a"), ord("z") + 1)}
     | {str(d) for d in range(10)})
+# Click/drag modifiers (U8): unique subset, full input level only.
+MOD_KEYS = frozenset({"ctrl", "shift", "alt"})
 HOST_ALLOWED_KEYS = frozenset({"enter", "esc", "tab", "space", "up", "down",
     "left", "right", "pageup", "pagedown"})
 # PS/2 set-1 scancodes; extended keys carry the 0xE0 prefix in the high
@@ -98,7 +103,16 @@ KEY_SCANCODES = {
     "a": 0x1E, "s": 0x1F, "d": 0x20, "f": 0x21, "g": 0x22, "h": 0x23,
     "j": 0x24, "k": 0x25, "l": 0x26,
     "z": 0x2C, "x": 0x2D, "c": 0x2E, "v": 0x2F, "b": 0x30, "n": 0x31,
-    "m": 0x32}
+    "m": 0x32,
+    # U8 vocabulary (set-1): F1-F10 0x3B-0x44, F11/F12 0x57/0x58,
+    # punctuation row, Insert extended. Win stays unallowlisted.
+    "f1": 0x3B, "f2": 0x3C, "f3": 0x3D, "f4": 0x3E, "f5": 0x3F,
+    "f6": 0x40, "f7": 0x41, "f8": 0x42, "f9": 0x43, "f10": 0x44,
+    "f11": 0x57, "f12": 0x58,
+    "minus": 0x0C, "equals": 0x0D, "lbracket": 0x1A, "rbracket": 0x1B,
+    "semicolon": 0x27, "quote": 0x28, "backtick": 0x29,
+    "backslash": 0x2B, "comma": 0x33, "period": 0x34, "slash": 0x35,
+    "insert": 0xE052}
 _HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 _USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@\\-]{0,63}$")
 _DOMAIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -165,6 +179,8 @@ def validate_chord(chord, level):
         raise PolicyError("duplicate key in chord")
     if set(parts) == {"ctrl", "alt", "delete"}:
         raise PolicyError("ctrl+alt+delete refused")
+    if set(parts) == {"alt", "f4"}:
+        raise PolicyError("alt+f4 refused (accident guard)")
     if level == "none":
         raise PolicyError("input_level=none: no input path (view lease)")
     if level == "limited":
@@ -173,6 +189,20 @@ def validate_chord(chord, level):
     elif any(p not in ALLOWED_KEYS for p in parts):
         raise PolicyError("key chord not allowlisted")
     return parts
+
+def validate_mods(mods, level):
+    """Click/drag modifiers (U8): a unique subset of ctrl/shift/alt,
+    full input level only (limited has no modifier keys). Returns the
+    list in caller order. Empty/None means no modifiers."""
+    if mods is None:
+        mods = []
+    if not isinstance(mods, (list, tuple)) \
+            or any(m not in MOD_KEYS for m in mods) \
+            or len(set(mods)) != len(mods):
+        raise PolicyError("mods must be a unique subset of ctrl/shift/alt")
+    if mods and level != "full":
+        raise PolicyError("click/drag mods require full input level")
+    return list(mods)
 
 def check_type_text(text):
     """One type-text rule set for RdpAdapter and validate_host_batch
@@ -868,42 +898,101 @@ class RdpAdapter:
         except Exception as e:
             return e
 
-    def click(self, x, y, button="left", count=1):
+    def _press_mods(self, mods):
+        self._rpc_input(lambda rpc: rpc.key_batch(
+            [("scancode", KEY_SCANCODES[m], True) for m in mods]))
+
+    def _release_mods(self, mods):
+        # Releases bypass the cancellation latch (STOP mid-click must
+        # not leave modifiers held).
+        self._rpc_input(lambda rpc: rpc.key_batch(
+            [("scancode", KEY_SCANCODES[m], False)
+             for m in reversed(mods)]), teardown=True)
+
+    def _with_mods(self, mods, fn):
+        """Run fn with modifiers held (U8). Releases always run once
+        the press may have landed; a typed press refusal pressed
+        nothing, so no release is sent. The original error stays
+        primary over a release failure."""
+        if not mods:
+            return fn()
+        error = None
+        active = False
+        try:
+            try:
+                self._press_mods(mods)
+                active = True
+            except InputNotSent:
+                raise
+            except Exception:
+                active = True  # press may have landed: release anyway
+                raise
+            return fn()
+        except Exception as e:
+            error = e
+        finally:
+            if active:
+                release_error = self._release(
+                    lambda: self._release_mods(mods))
+                if error is None:
+                    error = release_error
+        if error is not None:
+            raise error
+
+    def click(self, x, y, button="left", count=1, mods=()):
         self.sent = False
         self._check_input_allowed()
         _check_coord("x", x, self._cfg.width); _check_coord("y", y, self._cfg.height)
         if button not in ("left", "right", "middle"): raise PolicyError("bad button")
         if count not in (1, 2): raise PolicyError("bad click count")
+        mods = validate_mods(mods, self._cfg.input_level)
         self._move(x, y)
-        for _ in range(count):
-            error = None
-            try:
-                self._button(button, True)
-            except Exception as e:
-                error = e
-            # Release even if the press timed out: it may have
-            # been delivered.
-            release_error = self._release(
-                lambda: self._button(button, False))
-            if error is not None: raise error
-            if release_error is not None: raise release_error
 
-    def drag(self, x1, y1, x2, y2):
+        def press_cycles():
+            for _ in range(count):
+                error = None
+                try:
+                    self._button(button, True)
+                except Exception as e:
+                    error = e
+                # Release even if the press timed out: it may have
+                # been delivered.
+                release_error = self._release(
+                    lambda: self._button(button, False))
+                if error is not None: raise error
+                if release_error is not None: raise release_error
+        self._with_mods(mods, press_cycles)
+
+    def drag(self, x1, y1, x2, y2, mods=(), steps=10):
+        """Stepped drag (U8): `steps` interpolated moves (1..50,
+        default 10) so sliders/scrollbars that track motion see a
+        path, not a teleport. steps=1 jumps straight to the end."""
         self.sent = False
         self._check_input_allowed()
         for n, v, lim in (("x1", x1, self._cfg.width), ("y1", y1, self._cfg.height),
                           ("x2", x2, self._cfg.width), ("y2", y2, self._cfg.height)):
             _check_coord(n, v, lim)
+        mods = validate_mods(mods, self._cfg.input_level)
+        if isinstance(steps, bool) or not isinstance(steps, int) \
+                or not 1 <= steps <= 50:
+            raise PolicyError("drag steps must be int 1..50")
         self._move(x1, y1)
-        error = None
-        try:
-            self._button("left", True)
-            self._move(x2, y2)
-        except Exception as e:
-            error = e
-        release_error = self._release(lambda: self._button("left", False))
-        if error is not None: raise error
-        if release_error is not None: raise release_error
+
+        def press_and_move():
+            error = None
+            try:
+                self._button("left", True)
+                for i in range(1, steps + 1):
+                    self._move(
+                        int((x1 * (steps - i) + x2 * i) / steps + 0.5),
+                        int((y1 * (steps - i) + y2 * i) / steps + 0.5))
+            except Exception as e:
+                error = e
+            release_error = self._release(
+                lambda: self._button("left", False))
+            if error is not None: raise error
+            if release_error is not None: raise release_error
+        self._with_mods(mods, press_and_move)
 
     def scroll(self, x, y, dx, dy):
         self.sent = False
@@ -928,22 +1017,52 @@ class RdpAdapter:
         text never transits argv, logs or exceptions (U7). The whole
         text is checked before the first chunk (U1), so a control
         character at position 100 cannot leave 96 chars typed. A
-        typed refusal on the first chunk is InputNotSent; on a later
-        chunk, TypePartial with the accepted character count."""
+        typed refusal on the first segment is InputNotSent; on a
+        later segment, TypePartial with the accepted character
+        count. Newline becomes Enter and tab becomes Tab (U8) as
+        scancode press+release; CRLF is one Enter, a lone CR is
+        Enter too, so Windows line endings never double-fire."""
         self.sent = False
         self._check_type_allowed()
         check_type_text(text)
+        segments = []  # (kind, value, original_char_count)
+        i = 0
+        while i < len(text):
+            c = text[i]
+            if c == "\r" and text[i:i + 2] == "\r\n":
+                segments.append(("key", "enter", 2))
+                i += 2
+            elif c in "\n\r":
+                segments.append(("key", "enter", 1))
+                i += 1
+            elif c == "\t":
+                segments.append(("key", "tab", 1))
+                i += 1
+            else:
+                j = i
+                while j < len(text) and text[j] not in "\n\r\t":
+                    j += 1
+                run = text[i:j]
+                for k in range(0, len(run), TYPE_CHUNK_CHARS):
+                    chunk = run[k:k + TYPE_CHUNK_CHARS]
+                    segments.append(("text", chunk, len(chunk)))
+                i = j
         typed = 0
-        for i in range(0, len(text), TYPE_CHUNK_CHARS):
-            chunk = text[i:i + TYPE_CHUNK_CHARS]
+        for kind, value, count in segments:
             try:
-                self._rpc_input(
-                    lambda rpc, c=chunk: rpc.unicode_text(c))
+                if kind == "text":
+                    self._rpc_input(
+                        lambda rpc, c=value: rpc.unicode_text(c))
+                else:
+                    code = KEY_SCANCODES[value]
+                    self._rpc_input(lambda rpc, code=code: rpc.key_batch(
+                        [("scancode", code, True),
+                         ("scancode", code, False)]))
             except InputNotSent:
                 if typed == 0:
                     raise
                 raise TypePartial(typed) from None
-            typed += len(chunk)
+            typed += count
 
     def key(self, chord):
         """One atomic KeyBatch (press in order, release reversed;

@@ -29,9 +29,13 @@ Commands:
   screenshot [--region x,y,w,h] [--zoom x,y,w,h] [--out PATH] [--no-open]
   batch --ops '[{...}]' | --ops-file FILE [--base-shot ID] [--out PATH]
         [--settle-ms N]
-  click X Y [--button B] [--count N] [--base-shot ID] [--out PATH]
-        [--settle-ms N]
+  click X Y [--button B] [--count N] [--mods ctrl,shift]
+        [--base-shot ID] [--out PATH] [--settle-ms N]
   key CHORD | type TEXT      one-op batches (chained base)
+Batch ops (U8): move/click(mods)/drag(mods,steps)/scroll/type
+(\n=Enter, \t=Tab)/key (f1-f12, punctuation, insert; alt+f4 and win
+refused)/wait_change/wait_stable/expect{x,y,w,h,shot?,max_diff_pct,
+timeout_ms} (region must match cached shot, else EXPECT_FAILED).
 
 On a gateway with api>=2 (learned from host-status or the
 X-Deskgw-Api header and remembered in state), a full screenshot is a
@@ -54,7 +58,7 @@ Never print or log the credential; it is a surrogate swapped in on egress.
 The trace records command name, timings and error code only -- never typed
 text, coordinates or images.
 """
-import argparse, http.client, json, os, re, secrets, ssl, stat, sys
+import argparse, http.client, json, math, os, re, secrets, ssl, stat, sys
 import time, urllib.error, urllib.parse, urllib.request
 
 BASE = "https://raspberrypi.tail1d4696.ts.net:8443"
@@ -453,6 +457,19 @@ def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
     1..4 allowlisted parts (aliases normalized first)."""
     if not isinstance(ops, list) or not (1 <= len(ops) <= 20):
         raise HelperError("BAD_OPS", detail="ops must be a JSON list of 1..20")
+
+    def check_mods(op):
+        if "mods" not in op:
+            return
+        mods = op["mods"]
+        if not isinstance(mods, list) \
+                or any(m not in ("ctrl", "shift", "alt") for m in mods) \
+                or len(set(mods)) != len(mods):
+            raise HelperError(
+                "BAD_OPS",
+                detail="mods must be a unique subset of ctrl/shift/alt")
+        if not mods:
+            del op["mods"]  # empty = absent (older gateway compat)
     out = []
     for op in ops:
         if not isinstance(op, dict) or "op" not in op:
@@ -464,6 +481,7 @@ def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
         if kind == "click":
             op.setdefault("button", "left")
             op.setdefault("count", 1)
+            check_mods(op)
             if op["button"] not in ("left", "right", "middle") \
                     or isinstance(op["count"], bool) \
                     or not isinstance(op["count"], int) \
@@ -472,6 +490,16 @@ def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
         elif kind == "scroll":
             op.setdefault("dx", 0)
             op.setdefault("dy", 0)
+        elif kind == "drag":
+            check_mods(op)
+            if "steps" in op and (isinstance(op["steps"], bool)
+                                  or not isinstance(op["steps"], int)
+                                  or not 1 <= op["steps"] <= 50):
+                raise HelperError("BAD_OPS",
+                                  detail="drag steps must be int 1..50")
+        elif kind == "expect":
+            op.setdefault("timeout_ms", 5000)
+            op.setdefault("max_diff_pct", 1)
         elif kind == "wait_change":
             op.setdefault("timeout_ms", 5000)
         elif kind == "wait_stable":
@@ -484,7 +512,12 @@ def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
             allowed = {"ctrl", "alt", "shift", "enter", "esc", "tab",
                        "space", "backspace", "delete", "home", "end",
                        "pageup", "pagedown", "up", "down", "left",
-                       "right"} | {chr(c) for c in range(97, 123)} \
+                       "right", "insert", "minus", "equals",
+                       "lbracket", "rbracket", "semicolon", "quote",
+                       "backtick", "backslash", "comma", "period",
+                       "slash"} \
+                | {f"f{i}" for i in range(1, 13)} \
+                | {chr(c) for c in range(97, 123)} \
                 | {str(d) for d in range(10)}
             chord = op.get("chord")
             if not isinstance(chord, str) or not chord:
@@ -493,6 +526,9 @@ def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
             if set(parts) == {"ctrl", "alt", "delete"}:
                 raise HelperError("BAD_CHORD",
                                   detail="ctrl+alt+delete refused")
+            if set(parts) == {"alt", "f4"}:
+                raise HelperError("BAD_CHORD",
+                                  detail="alt+f4 refused (accident guard)")
             # Gateway parity: 1..4 parts, no empty/duplicate/unknown.
             # Detail never echoes the chord (gateway messages don't).
             if not 1 <= len(parts) <= 4 \
@@ -515,20 +551,25 @@ def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
                 raise HelperError(
                     "BAD_TYPE_TEXT",
                     detail="type text contains control/surrogate characters")
-        elif kind not in ("move", "drag"):
+        elif kind != "move":
             raise HelperError("BAD_OPS", detail=f"unknown op {kind!r}")
-        fields = {"move": {"op", "x", "y"},
-                  "click": {"op", "x", "y", "button", "count"},
-                  "drag": {"op", "x", "y", "x2", "y2"},
-                  "scroll": {"op", "x", "y", "dx", "dy"},
-                  "type": {"op", "text"}, "key": {"op", "chord"},
-                  "wait_change": {"op", "timeout_ms"},
-                  "wait_stable": {"op", "quiet_ms", "timeout_ms"}}[kind]
-        if set(op) != fields:
+        required = {"move": {"op", "x", "y"},
+                    "click": {"op", "x", "y", "button", "count"},
+                    "drag": {"op", "x", "y", "x2", "y2"},
+                    "scroll": {"op", "x", "y", "dx", "dy"},
+                    "type": {"op", "text"}, "key": {"op", "chord"},
+                    "wait_change": {"op", "timeout_ms"},
+                    "wait_stable": {"op", "quiet_ms", "timeout_ms"},
+                    "expect": {"op", "x", "y", "w", "h", "max_diff_pct",
+                               "timeout_ms"}}[kind]
+        optional = {"click": {"mods"}, "drag": {"mods", "steps"},
+                    "expect": {"shot"}}.get(kind, set())
+        if not required <= set(op) or set(op) - required - optional:
             raise HelperError(
                 "BAD_OPS",
-                detail=f"{kind} fields must be exactly {sorted(fields)}")
-        for k in ("x", "y", "x2", "y2", "dx", "dy",
+                detail=f"{kind} fields must be {sorted(required)} "
+                       f"plus optional {sorted(optional)}")
+        for k in ("x", "y", "x2", "y2", "dx", "dy", "w", "h",
                   "timeout_ms", "quiet_ms"):
             if k in op and (isinstance(op[k], bool)
                             or not isinstance(op[k], int)):
@@ -550,6 +591,19 @@ def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
         if kind == "wait_stable" and op["quiet_ms"] > op["timeout_ms"]:
             raise HelperError("BAD_OPS",
                               detail="quiet_ms must be <= timeout_ms")
+        if kind == "expect":
+            if not (1 <= op["w"] <= width and 1 <= op["h"] <= height
+                    and op["x"] + op["w"] <= width
+                    and op["y"] + op["h"] <= height):
+                raise HelperError("BAD_OPS",
+                                  detail="expect region outside desktop")
+            v = op["max_diff_pct"]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(v) or not 0 <= v <= 100:
+                raise HelperError("BAD_OPS",
+                                  detail="max_diff_pct must be 0..100")
+            if "shot" in op and not SHOT_RE.match(str(op["shot"])):
+                raise HelperError("BAD_OPS", detail="bad expect shot")
         out.append(op)
     return out
 
@@ -1075,10 +1129,12 @@ class Helper:
         return self._fetch_post_shot(result, out, t0)
 
     def click(self, x, y, button="left", count=1, base_shot=None, out=None,
-              settle_ms=None):
-        return self.batch([{"op": "click", "x": x, "y": y, "button": button,
-                            "count": count}], base_shot, out,
-                          settle_ms=settle_ms)
+              settle_ms=None, mods=None):
+        op = {"op": "click", "x": x, "y": y, "button": button,
+              "count": count}
+        if mods:
+            op["mods"] = list(mods)
+        return self.batch([op], base_shot, out, settle_ms=settle_ms)
 
     def key(self, chord, base_shot=None, out=None, settle_ms=None):
         return self.batch([{"op": "key", "chord": chord}], base_shot, out,
@@ -1274,6 +1330,7 @@ def build_parser():
     p.add_argument("y", type=int)
     p.add_argument("--button", default="left")
     p.add_argument("--count", type=int, default=1)
+    p.add_argument("--mods", help="comma list: ctrl,shift,alt")
     p.add_argument("--base-shot")
     p.add_argument("--out")
     p.add_argument("--settle-ms", type=int)
@@ -1346,8 +1403,10 @@ def _dispatch(helper, a):
         return helper.batch(json.loads(text), a.base_shot, a.out,
                             settle_ms=a.settle_ms)
     if a.cmd == "click":
+        mods = [m.strip() for m in a.mods.split(",") if m.strip()] \
+            if a.mods else None
         return helper.click(a.x, a.y, a.button, a.count, a.base_shot, a.out,
-                            settle_ms=a.settle_ms)
+                            settle_ms=a.settle_ms, mods=mods)
     if a.cmd == "key":
         return helper.key(a.chord, a.base_shot, a.out, settle_ms=a.settle_ms)
     if a.cmd == "type":

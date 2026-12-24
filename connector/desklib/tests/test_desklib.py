@@ -7,7 +7,7 @@ PNG=b"\x89PNG\r\n\x1a\n"+b"\x00"*8+(1600).to_bytes(4,"big")+(1000).to_bytes(4,"b
 class FakeAdapter:
     def __init__(self): self.calls=[]; self.shots=[PNG,PNG]
     def screenshot(self): return self.shots.pop(0) if len(self.shots)>1 else self.shots[0]
-    def click(self,x,y,b="left",c=1): self.calls.append(("click",x,y))
+    def click(self,x,y,b="left",c=1,mods=()): self.calls.append(("click",x,y))
     def type_text(self,t): self.calls.append(("type",t))
     def key(self,ch): self.calls.append(("key",ch))
 class T(unittest.TestCase):

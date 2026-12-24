@@ -1375,7 +1375,8 @@ class HostService:
                     # SESSION_LOST before this op sends anything.
                     self._last_input_frame = self._current_frame(
                         adapter, gen, sess["epoch"])
-                self._run_op(op, deadline, gen, adapter, sess["epoch"])
+                self._run_op(op, deadline, gen, adapter, sess["epoch"],
+                             base_shot_id=doc["base_shot"])
             except _WaitTimeout:
                 error = "WAIT_TIMEOUT"
                 break
@@ -1444,7 +1445,8 @@ class HostService:
         # frame from before it did. Skipped on OUTCOME_UNKNOWN (the
         # session is being torn down) and settle_ms=0.
         if error != "OUTCOME_UNKNOWN" and completed > 0 \
-                and doc["ops"][-1]["op"] not in ("wait_change", "wait_stable") \
+                and doc["ops"][-1]["op"] not in ("wait_change", "wait_stable",
+                                                 "expect") \
                 and self._adapter is adapter \
                 and self.gw.sessions.get("host")["state"] == "READY":
             settle_error = self._settle(
@@ -1486,16 +1488,19 @@ class HostService:
         self.gw.audit.append("batch_outcome", outcome_audit)
         return result
 
-    def _run_op(self, op, deadline, gen=None, adapter=None, epoch=None):
+    def _run_op(self, op, deadline, gen=None, adapter=None, epoch=None,
+                base_shot_id=None):
         a, kind = adapter if adapter is not None else self._adapter, op["op"]
         if a is None:
             raise HostError(409, "STOPPED")
         if kind == "move":
             a.move(op["x"], op["y"])
         elif kind == "click":
-            a.click(op["x"], op["y"], op["button"], op["count"])
+            a.click(op["x"], op["y"], op["button"], op["count"],
+                    mods=op.get("mods", ()))
         elif kind == "drag":
-            a.drag(op["x"], op["y"], op["x2"], op["y2"])
+            a.drag(op["x"], op["y"], op["x2"], op["y2"],
+                   mods=op.get("mods", ()), steps=op.get("steps", 10))
         elif kind == "scroll":
             a.scroll(op["x"], op["y"], op["dx"], op["dy"])
         elif kind == "type":
@@ -1511,6 +1516,53 @@ class HostService:
                               quiet_ms=op["quiet_ms"],
                               gen=gen, adapter=a, epoch=epoch):
                 raise _WaitTimeout()
+        elif kind == "expect":
+            self._expect(op, deadline, gen, a, epoch, base_shot_id)
+
+    def _expect(self, op, deadline, gen, adapter, epoch, base_shot_id):
+        """expect (U8): wait until a full-frame region matches the
+        same region of a cached shot (op shot, default the batch
+        base) within max_diff_pct, else EXPECT_FAILED. Sends no
+        input; the reference must be same-epoch. A region reference
+        shot must contain the expect region (offset-adjusted)."""
+        from desklib.imaging import ImagingUnavailable
+        ref_id = op.get("shot") or base_shot_id
+        ref = self.cache.get(ref_id) if ref_id else None
+        if ref is None or ref.epoch != epoch:
+            raise HostError(409, "EXPECT_FAILED")
+        x, y, w, h = op["x"], op["y"], op["w"], op["h"]
+        box = (x, y, x + w, y + h)
+        if ref.region is None:
+            ref_box = box
+        else:
+            rx, ry, rw, rh = ref.region
+            if x < rx or y < ry or x + w > rx + rw or y + h > ry + rh:
+                raise HostError(409, "EXPECT_FAILED")
+            ref_box = (x - rx, y - ry, x - rx + w, y - ry + h)
+        ref_frame = Frame(ref.frame_number, epoch, ref.data)
+        end = min(deadline, self.clock() + op["timeout_ms"] / 1000.0)
+        while True:
+            if self._cancel.is_set():
+                raise HostError(409, "STOPPED")
+            cur = self._current_frame(adapter, gen, epoch)
+            try:
+                with self._timed("decode"):
+                    diff = ref_frame.diff_fraction(
+                        cur, box_self=ref_box, box_other=box)
+            except ImagingUnavailable:
+                # Corrupt fresh or reference frame: evict/delete so
+                # it is never served again; host loop reports
+                # FRAME_UNREADABLE and keeps the lease (U1).
+                self.frames.evict(cur)
+                self.cache.delete(ref_id)
+                raise
+            if diff * 100.0 <= op["max_diff_pct"]:
+                return
+            now = self.clock()
+            if now >= end:
+                raise HostError(409, "EXPECT_FAILED")
+            self._wait_slice(adapter, cur.number,
+                             min(250.0, (end - now) * 1000), gen)
 
     def _wait_slice(self, adapter, after_number, slice_ms, gen):
         """Block up to slice_ms for a newer frame. STOP never queues:
