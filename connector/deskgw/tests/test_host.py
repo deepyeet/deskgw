@@ -1431,7 +1431,65 @@ class TestOneRequestU5(unittest.TestCase):
                              "ops": [{"op": "move", "x": 5, "y": 5}]})
             shot = svc.get_shot(out["shot_id"])
         self.assertIsNone(svc.batch_outcome(f"{0:032x}"))  # evicted
-        self.assertIsNotNone(svc.batch_outcome(f"{16:032x}"))
+        # Exactly the last 16 are retained (U5/U6 review: pruning
+        # to MAX-1 kept only 15), and polling does not shrink it.
+        for i in range(1, 17):
+            self.assertIsNotNone(svc.batch_outcome(f"{i:032x}"), i)
+        self.assertIsNotNone(svc.batch_outcome(f"{1:032x}"))
+
+    def test_jpeg_transcode_failure_falls_back_to_png(self):
+        gw, svc, adapters, _ = make()
+        api = self._api(gw, svc)
+        self._open(gw, svc, api)
+        accept = {**AUTH, "Accept": "image/jpeg"}
+
+        def boom(shot):
+            raise HostError(502, "FRAME_UNREADABLE", reason="CLI_ERROR")
+        svc.jpeg_of_shot = boom
+        code, ctype, body, hdr = api.handle(
+            "POST", "/v1/host/screenshot", accept, b"{}")
+        self.assertEqual((code, ctype), (200, "image/png"))
+        self.assertEqual(body, png())
+        self.assertEqual(hdr["X-Body-Sha256"], hdr["X-Shot-Sha256"])
+        # Batch: PNG inline with the result header, not a lost shot.
+        doc = {"base_shot": hdr["X-Shot-Id"], "batch_id": "9" * 32,
+               "settle_ms": 0,
+               "ops": [{"op": "move", "x": 5, "y": 5}]}
+        code, ctype, body, hdr = api.handle(
+            "POST", "/v1/host/batch", accept, json.dumps(doc).encode())
+        self.assertEqual((code, ctype), (200, "image/png"))
+        self.assertEqual(json.loads(hdr["X-Deskgw-Result"])
+                         ["completed_ops"], 1)
+
+    def test_settle_failure_isolated_and_capped_by_deadline(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc, mode="control")
+        shot = svc.screenshot()
+
+        def boom(*a):
+            raise RuntimeError("settle boom")
+        svc._settle = boom
+        with contextlib.redirect_stderr(io.StringIO()):
+            out = svc.batch({"base_shot": shot.shot_id,
+                             "settle_ms": 800,
+                             "ops": [{"op": "move", "x": 5, "y": 5}]})
+        self.assertEqual(out["completed_ops"], 1)
+        self.assertIsNone(out["error"])  # result + post-shot survive
+        self.assertIsNotNone(out["shot_id"])
+        # Past the batch deadline, settle is capped to zero.
+        shot = svc.get_shot(out["shot_id"])
+        orig_move = adapters[0].move
+
+        def slow_move(x, y):
+            clock.t += 61  # batch deadline (60s) passes during the op
+            orig_move(x, y)
+        adapters[0].move = slow_move
+        seen = []
+        svc._settle = lambda ms, *a: seen.append(ms)
+        out = svc.batch({"base_shot": shot.shot_id, "settle_ms": 3000,
+                         "ops": [{"op": "move", "x": 5, "y": 5}]})
+        self.assertEqual(seen, [0])
+        self.assertEqual(out["completed_ops"], 1)
 
     def test_settle_waits_for_reaction_visible_in_post_shot(self):
         gw, svc, adapters, _ = make()

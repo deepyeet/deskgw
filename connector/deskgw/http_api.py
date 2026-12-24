@@ -447,24 +447,28 @@ class LrApi:
                 if accept_jpeg and result.get("shot_id"):
                     shot = self.host.shot_for_result(result["shot_id"])
                     if shot is not None:
+                        # JPEG transcode failure falls back to the
+                        # audited PNG inline (U5/U6 review): input
+                        # already ran, so the post-shot must not be
+                        # lost to an encode fault the PNG survives.
                         try:
-                            jpeg = self.host.jpeg_of_shot(shot)
+                            data = self.host.jpeg_of_shot(shot)
+                            ctype = "image/jpeg"
                         except HostError:
-                            jpeg = None  # input ran; JSON result stands
-                        if jpeg is not None:
-                            header = json.dumps(
-                                result, sort_keys=True,
-                                separators=(",", ":"),
-                                ensure_ascii=True)
-                            if len(header.encode()) <= 4096:
-                                return 200, "image/jpeg", jpeg, {
-                                    "Cache-Control": "no-store",
-                                    "X-Deskgw-Result": header,
-                                    "X-Shot-Id": shot.shot_id,
-                                    "X-Shot-Sha256": shot.sha256,
-                                    "X-Body-Sha256": hashlib.sha256(
-                                        jpeg).hexdigest(),
-                                    "X-Session-Epoch": str(shot.epoch)}
+                            data, ctype = shot.data, "image/png"
+                        header = json.dumps(
+                            result, sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=True)
+                        if len(header.encode()) <= 4096:
+                            return 200, ctype, data, {
+                                "Cache-Control": "no-store",
+                                "X-Deskgw-Result": header,
+                                "X-Shot-Id": shot.shot_id,
+                                "X-Shot-Sha256": shot.sha256,
+                                "X-Body-Sha256": hashlib.sha256(
+                                    data).hexdigest(),
+                                "X-Session-Epoch": str(shot.epoch)}
                 return self._host_json(200, result)
             return self._host_json(404, {"error": "UNKNOWN_OP", "reason": "UNKNOWN"})
         except HostError as e:
@@ -490,9 +494,14 @@ class LrApi:
     def _shot_response(self, shot, jpeg=False):
         # X-Shot-Sha256 is always the audited PNG hash (the stale
         # check's frame); X-Body-Sha256 covers the bytes sent (U5).
+        # A JPEG transcode failure serves the PNG instead of failing
+        # a shot that is already captured, audited and cached.
         if jpeg:
-            data = self.host.jpeg_of_shot(shot)
-            ctype = "image/jpeg"
+            try:
+                data = self.host.jpeg_of_shot(shot)
+                ctype = "image/jpeg"
+            except HostError:
+                data, ctype = shot.data, "image/png"
         else:
             data, ctype = shot.data, "image/png"
         return 200, ctype, data, {
@@ -604,23 +613,88 @@ def make_server(api, host, port):
             pass
 
         def _do(self, method):
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(min(length, MAX_BODY + 1)) if length else b""
-            code, ctype, data, extra = api.handle(
-                method, self.path.split("?")[0], dict(self.headers), body,
-                peer=self.client_address[0])
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            for k, v in extra.items():
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(data)
+            # Keep-alive framing (U5/U6 review): any request body we
+            # do not fully drain would be parsed as the next request
+            # line on a reused connection. Oversize, chunked,
+            # duplicate/invalid Content-Length and short reads are
+            # answered, then the connection is closed -- never
+            # drained unboundedly and never left desynced.
+            close = False
+            lengths = self.headers.get_all("Content-Length") or []
+            length = 0
+            framing_error = False
+            if self.headers.get("Transfer-Encoding") is not None:
+                framing_error = True
+            elif len(set(lengths)) > 1:
+                framing_error = True
+            elif lengths:
+                try:
+                    length = int(lengths[0])
+                except ValueError:
+                    framing_error = True
+                if length < 0:
+                    framing_error = True
+            if framing_error:
+                close = True
+                code, ctype, data, extra = (
+                    400, "application/json",
+                    b'{"error":"BAD_FRAMING"}', {})
+            else:
+                body = self.rfile.read(min(length, MAX_BODY + 1)) \
+                    if length else b""
+                if len(body) < min(length, MAX_BODY + 1) \
+                        or length > MAX_BODY + 1:
+                    close = True  # unread remainder / short read
+                try:
+                    code, ctype, data, extra = api.handle(
+                        method, self.path.split("?")[0],
+                        dict(self.headers), body,
+                        peer=self.client_address[0])
+                except Exception:
+                    # A handler fault must still frame a response;
+                    # connection state is unknown afterwards.
+                    close = True
+                    code, ctype, data, extra = (
+                        500, "application/json",
+                        b'{"error":"INTERNAL"}', {})
+            if close:
+                self.close_connection = True
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                if close:
+                    self.send_header("Connection", "close")
+                for k, v in extra.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                if method != "HEAD":
+                    self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
         def do_GET(self):
             self._do("GET")
 
         def do_POST(self):
             self._do("POST")
+
+        # Every other method goes through the same drain/close
+        # framing instead of BaseHTTPRequestHandler's 501, which
+        # would leave an unread body to desync keep-alive.
+        def do_PUT(self):
+            self._do("PUT")
+
+        def do_DELETE(self):
+            self._do("DELETE")
+
+        def do_PATCH(self):
+            self._do("PATCH")
+
+        def do_HEAD(self):
+            self._do("HEAD")
+
+        def do_OPTIONS(self):
+            self._do("OPTIONS")
 
     return ThreadingHTTPServer((host, port), H)

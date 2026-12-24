@@ -367,24 +367,27 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(self.gw.opens, 1)
 
     # -- retries / connection errors ------------------------------------------
-    def test_busy_and_429_retried_before_input(self):
+    def test_busy_batch_never_retried_safe_requests_retried(self):
+        # U5/U6 review: generic retry is safe-requests only. A BUSY
+        # batch surfaces at once (never replayed); a 429 screenshot
+        # (refused before capture) still retries with backoff.
         self.look()
         self.gw.busy_batch = 2
-        self.helper.click(1, 1)
-        self.assertEqual(self.gw.clicks, [(1, 1)])  # applied exactly once
-        self.assertEqual(self.gw.batches, 3)
+        with self.assertRaises(HelperError) as cm:
+            self.helper.click(1, 1)
+        self.assertEqual(cm.exception.error, "BUSY")
+        self.assertEqual(self.gw.batches, 1)
+        self.assertEqual(self.gw.clicks, [])
         self.gw.rate_screenshot = 2
         self.look()
         self.assertTrue(self.sleeps)  # backoff happened
 
     def test_busy_exhaustion_surfaces_error(self):
         self.look()
-        self.gw.busy_batch = 10
+        self.gw.rate_screenshot = 10
         with self.assertRaises(HelperError) as cm:
-            self.helper.click(1, 1)
-        self.assertEqual(cm.exception.error, "BUSY")
-        self.assertEqual(self.gw.batches, 4)   # 1 try + 3 retries
-        self.assertEqual(self.gw.clicks, [])
+            self.look()
+        self.assertEqual(cm.exception.error, "RATE_LIMITED")
 
     def test_batch_connection_error_never_retried_and_clears_base(self):
         self.look()
@@ -829,6 +832,86 @@ class U6OneRequestTest(unittest.TestCase):
         before = len(self.gw.requests)
         self.helper.click(5, 5)
         self.assertEqual(len(self.gw.requests) - before, 1)
+
+    def test_api_unlearns_on_rollback_to_api1(self):
+        self.look()
+        self.assertEqual(self.helper.state.load()["api"], 2)
+        self.gw.api = 1  # gateway rolled back: PNG, no api header
+        info = self.look()
+        self.assertEqual(info["format"], "png")
+        self.assertEqual(self.helper.state.load()["api"], 1)
+        before = len(self.gw.requests)
+        self.helper.click(5, 5)  # v1 flow again, no batch_id sent
+        self.assertEqual(len(self.gw.requests) - before, 2)
+        self.assertNotIn("batch_id", self.gw.last_batch_body)
+
+    def test_png_inline_post_shot_accepted(self):
+        # Gateway JPEG transcode fell back to PNG inline with the
+        # result header: helper chains it as the base.
+        self.look()
+        orig = self.gw.__call__
+
+        def png_batch(method, path, body=None, timeout=60,
+                      headers=None, fresh=False):
+            code, hdrs, raw, dt = orig(method, path, body, timeout,
+                                       headers, fresh)
+            if path == "/v1/host/batch":
+                raw = png_bytes(180)
+            return code, hdrs, raw, dt
+        self.helper.transport = png_batch
+        out = self.helper.click(5, 5)
+        self.assertEqual(out["format"], "png")
+        self.assertTrue(out["base_stored"])
+
+    def test_poll_deadline_bounds_requests(self):
+        # A hung outcome poll must not stretch past its deadline:
+        # per-request timeout is capped by the remaining time and
+        # there is no BUSY/429 retry loop inside the poll.
+        seen = []
+
+        def hung(method, path, body=None, timeout=60, headers=None,
+                 fresh=False):
+            seen.append(timeout)
+            raise TransportError("TimeoutError")
+        helper = Helper(transport=hung, state=self.helper.state,
+                        sleep=lambda _s: None)
+        orig_monotonic = deskgw.time.monotonic
+        ticks = iter([0.0, 0.0, 1000.0])
+        deskgw.time.monotonic = lambda: next(ticks, 1000.0)
+        try:
+            self.assertIsNone(helper._poll_batch_outcome("a" * 32, 0))
+        finally:
+            deskgw.time.monotonic = orig_monotonic
+        self.assertEqual(len(seen), 1)
+        self.assertLessEqual(seen[0], 5.0)
+
+    def test_transport_repeats_only_safe_requests(self):
+        transport = deskgw.HttpTransport()
+        transport._request_headers = lambda path, headers: {}
+        calls = []
+
+        class Conn:
+            sock = None
+            def close(self):
+                pass
+        transport._new_connection = lambda timeout: Conn()
+
+        def flaky(conn, method, path, data, headers, timeout):
+            calls.append(path)
+            if len(calls) % 2 == 1:
+                raise ConnectionResetError()
+            return 200, {}, b"{}", False
+        transport._send = flaky
+        # GET and ack repeat once on a fresh connection.
+        self.assertEqual(transport("GET", "/v1/host/status")[0], 200)
+        self.assertEqual(transport("POST", "/v1/host/ack", {})[0], 200)
+        # Screenshot/session/batch never repeat.
+        for path in ("/v1/host/screenshot", "/v1/host/session",
+                     "/v1/host/batch"):
+            calls.clear()
+            with self.assertRaises(TransportError):
+                transport("POST", path, {})
+            self.assertEqual(len(calls), 1, path)
 
     def test_bench_keepalive_and_server_timings(self):
         self.look()

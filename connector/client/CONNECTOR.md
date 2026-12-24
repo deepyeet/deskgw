@@ -78,7 +78,11 @@ that compared now with now and silently disabled the stale check.
   `outcome_unknown: false`) — it never resends. A repeated `batch_id`
   gateway-side is `409 DUPLICATE_BATCH` and never runs again. On an
   api-1 gateway the U3 flow (batch + post-shot fetch, 2 requests) is
-  used unchanged. The transport reuses one `http.client` connection
+  used unchanged. A definitive host response with no api field/header
+  unlearns a remembered api=2 (gateway rollback), so the helper stops
+  sending `batch_id`/`settle_ms`/`of` an api-1 gateway rejects. If the
+  gateway JPEG transcode fails it serves the audited PNG instead
+  (screenshot and inline batch post-shot); `format` reports which. The transport reuses one `http.client` connection
   per process; `bench --keepalive` measures reused vs fresh status
   calls (reused median <=0.25s plans a long-lived process).
 - Region shots and black frames never become the base. A failed post-shot
@@ -90,8 +94,11 @@ that compared now with now and silently disabled the stale check.
   `screenshot` returns `NEEDS_OPEN` — the owner may be back at the PC, and
   opening takes their console. Run explicit `open` only when that is
   intended. Input commands never auto-open.
-- `BUSY`/`429` are retried up to 3 times with backoff (refused before any
-  input). A connection error on a batch is never retried: outcome unknown,
+- `BUSY`/`429` are retried up to 3 times with backoff only for safe
+  requests (GETs, screenshot, ack, lr search); batch, session and lr
+  writes surface them at once and are never replayed by the generic
+  path. The transport likewise repeats a dead reused connection only
+  for GETs and ack. A connection error on a batch is never retried: outcome unknown,
   base cleared, look before acting. Connection errors on every command
   print one JSON object (`CONNECTION_ERROR`), never a traceback.
 - Client validation mirrors the gateway bounds: coords within

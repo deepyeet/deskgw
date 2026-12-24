@@ -9,6 +9,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from deskgw import Gateway, Ed25519Signer, PolicyError
 from deskgw.http_api import (LrApi, RateLimiter, RelayClient, build_relay_body,
+                             make_server,
                              validate_bind, validate_relay_url)
 from deskgw.provision import pairing_decode, pairing_encode, provision
 
@@ -210,3 +211,81 @@ class TestRelayPinPreviewCapCtlE2E(unittest.TestCase):
                 self.assertEqual(a.handle("GET", "/v1/lr/status", AUTH)[0], 403)
             finally:
                 ctl.stop()
+
+class TestKeepaliveFraming(unittest.TestCase):
+    """U5/U6 review: unread/oversize/chunked bodies must close the
+    connection, never desync the next request on a reused socket."""
+
+    def _server(self):
+        import threading
+        _gw, a = api()
+        # Ephemeral port: make_server requires an explicit port, so
+        # find a free one first.
+        import socket as _s
+        sk = _s.socket(); sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]; sk.close()
+        srv = make_server(a, "127.0.0.1", port)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return port
+
+    def _read_response(self, f):
+        status = f.readline().decode().strip()
+        headers = {}
+        while True:
+            line = f.readline().decode()
+            if line in ("\r\n", "\n", ""):
+                break
+            k, _, v = line.partition(":")
+            headers[k.strip().lower()] = v.strip()
+        body = f.read(int(headers.get("content-length") or 0))
+        return status, headers, body
+
+    def test_keepalive_two_requests_one_connection(self):
+        import socket
+        port = self._server()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            f = s.makefile("rb")
+            for _ in range(2):
+                s.sendall(b"GET /v1/lr/status HTTP/1.1\r\nHost: x\r\n"
+                          b"Authorization: Bearer " +
+                          TOKEN.encode() + b"\r\n\r\n")
+                status, headers, _body = self._read_response(f)
+                self.assertIn(" 200 ", status)
+                self.assertNotEqual(headers.get("connection"), "close")
+
+    def test_oversize_body_closes_not_desyncs(self):
+        import socket
+        from deskgw.http_api import MAX_BODY
+        port = self._server()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            f = s.makefile("rb")
+            body = b"x" * (MAX_BODY + 100)
+            s.sendall(b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                      b"Authorization: Bearer " + TOKEN.encode() +
+                      b"\r\nContent-Length: " +
+                      str(len(body)).encode() + b"\r\n\r\n" + body)
+            status, headers, _body = self._read_response(f)
+            self.assertIn(" 413 ", status)
+            self.assertEqual(headers.get("connection"), "close")
+            # Server closed: no leftover body parsed as a request.
+            self.assertEqual(f.readline(), b"")
+
+    def test_chunked_and_bad_length_close(self):
+        import socket
+        port = self._server()
+        for req in (b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                    b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: nope\r\n\r\n",
+                    b"POST /v1/lr/search HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: -1\r\n\r\n"):
+            with socket.create_connection(("127.0.0.1", port),
+                                          timeout=5) as s:
+                f = s.makefile("rb")
+                s.sendall(req)
+                status, headers, _body = self._read_response(f)
+                self.assertIn(" 400 ", status)
+                self.assertEqual(headers.get("connection"), "close")

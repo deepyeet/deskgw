@@ -1046,12 +1046,17 @@ class HostService:
         return {"acked": 1 if self.cache.delete(shot_id) else 0}
 
     # -- batch ------------------------------------------------------------------
-    def _prune_outcomes_locked(self):
+    def _prune_outcomes_locked(self, limit=BATCH_OUTCOME_MAX):
+        """Expire done outcomes and evict oldest done past `limit`.
+        Retention is the last BATCH_OUTCOME_MAX outcomes (U5/U6
+        review): pruning to MAX-1 on every poll/store silently kept
+        only 15, and a long-running batch stored at capacity could
+        evict itself (its reservation held the oldest slot)."""
         now = self.clock()
         for bid in [b for b, v in self._batch_outcomes.items()
                     if v["state"] == "done" and now >= v["expires"]]:
             del self._batch_outcomes[bid]
-        while len(self._batch_outcomes) >= BATCH_OUTCOME_MAX:
+        while len(self._batch_outcomes) > limit:
             done = [b for b, v in self._batch_outcomes.items()
                     if v["state"] == "done"]
             if not done:
@@ -1072,6 +1077,10 @@ class HostService:
                     "batch_id": batch_id, "state": "running",
                     "completed_ops": None, "error": None}
                 raise HostError(409, "DUPLICATE_BATCH", outcome=outcome)
+            # Make room for this reservation by evicting oldest done
+            # outcomes only; reserved (running/queued) entries are
+            # never evicted, so a full house of them is BUSY.
+            self._prune_outcomes_locked(limit=BATCH_OUTCOME_MAX - 1)
             if len(self._batch_outcomes) >= BATCH_OUTCOME_MAX:
                 raise HostError(409, "BUSY")
             self._batch_outcomes[batch_id] = {
@@ -1099,6 +1108,10 @@ class HostService:
         if result.get("typed_chars") is not None:
             outcome["typed_chars"] = result["typed_chars"]
         with self._batch_outcomes_lock:
+            # Reinsert at the newest end: completion order, not
+            # reservation order, decides retention, so the outcome
+            # just stored is never the one pruned at capacity.
+            self._batch_outcomes.pop(batch_id, None)
             self._batch_outcomes[batch_id] = {
                 "state": "done", "outcome": outcome,
                 "expires": self.clock() + BATCH_OUTCOME_TTL_S}
@@ -1449,8 +1462,19 @@ class HostService:
                                                  "expect") \
                 and self._adapter is adapter \
                 and self.gw.sessions.get("host")["state"] == "READY":
-            settle_error = self._settle(
-                doc.get("settle_ms", DEFAULT_SETTLE_MS), gen, adapter, lease)
+            # Cap settle by the batch deadline and isolate its
+            # failures (U5/U6 review): settle is a best-effort wait
+            # for the post-shot, never a reason to lose the batch
+            # result or its outcome audit after input already ran.
+            remaining_ms = max(
+                0, int((deadline - self.clock()) * 1000))
+            try:
+                settle_error = self._settle(
+                    min(doc.get("settle_ms", DEFAULT_SETTLE_MS),
+                        remaining_ms), gen, adapter, lease)
+            except Exception as e:
+                self._note_error("SETTLE_FAILED", reason_for_error(e), e)
+                settle_error = None
             if settle_error is not None and error is None:
                 error = settle_error
                 op_index = len(doc["ops"]) - 1
