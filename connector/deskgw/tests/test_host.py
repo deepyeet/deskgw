@@ -553,6 +553,44 @@ class TestRefusedInputU1(unittest.TestCase):
         self.assertTrue(gw.leases.active("host"))
         self.assertEqual(gw.sessions.get("host")["state"], "READY")
 
+    def test_input_not_sent_and_type_partial_keep_lease(self):
+        # U7: typed daemon refusal = message not queued. OP_NOT_SENT
+        # / TYPE_PARTIAL stop the batch, keep session and lease, and
+        # TYPE_PARTIAL carries the accepted character count into the
+        # result and the stored batch outcome.
+        from desklib import InputNotSent, TypePartial
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+
+        def refused(x, y, button="left", count=1):
+            adapters[0].sent = True
+            raise InputNotSent("daemon refused input")
+        adapters[0].click = refused
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "click", "x": 1, "y": 1, "button": "left",
+             "count": 1},
+            {"op": "move", "x": 2, "y": 2}]})
+        self.assertEqual((out["completed_ops"], out["error"]),
+                         (0, "OP_NOT_SENT"))
+        self.assertTrue(gw.leases.active("host"))
+        self.assertEqual(gw.sessions.get("host")["state"], "READY")
+        self.assertIsNotNone(out["shot_id"])  # post-shot still taken
+
+        def partial(text):
+            adapters[0].sent = True
+            raise TypePartial(96)
+        adapters[0].type_text = partial
+        shot = svc.screenshot()
+        out = svc.batch({"base_shot": shot.shot_id,
+                         "batch_id": "b" * 32,
+                         "ops": [{"op": "type", "text": "x" * 200}]})
+        self.assertEqual((out["completed_ops"], out["error"],
+                          out["typed_chars"]), (0, "TYPE_PARTIAL", 96))
+        self.assertTrue(gw.leases.active("host"))
+        outcome = svc.batch_outcome("b" * 32)
+        self.assertEqual((outcome["error"], outcome["typed_chars"]),
+                         ("TYPE_PARTIAL", 96))
+
     def test_policy_error_after_sent_is_outcome_unknown_revoked(self):
         from desklib import PolicyError as AdapterPolicyError
         gw, svc, adapters, _ = self._control()

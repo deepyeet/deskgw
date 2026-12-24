@@ -21,7 +21,7 @@ frame) -- the U4 frame store keys reuse on it. Screenshot size follows connect
 desktopwidth/height; "change" alters frame colour per screenshot
 (stale/wait tests).
 """
-import json, os, re, sys, time
+import json, os, re, signal, subprocess, sys, time
 ALLOWED = {"connect", "disconnect", "status", "screenshot", "daemon",
            "cert", "mouse-move", "mouse-button", "wheel", "type-unicode",
            "key-scancode", "wait-frame"}
@@ -163,6 +163,29 @@ def status_report(state, scenario):
                  + ("true" if state.get("credentials") else "false"))
     return "\n".join(lines)
 
+def _stop_rpc_server(state):
+    pid = state.pop("rpc_pid", None)
+    sock = state.pop("rpc_socket", None)
+    if pid:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                ours = b"fake_agent_socket" in f.read()
+        except OSError:
+            ours = False
+        if ours:
+            try: os.kill(pid, signal.SIGTERM)
+            except OSError: pass
+            for _ in range(100):
+                try: os.kill(pid, 0)
+                except OSError: break
+                time.sleep(0.01)
+            else:
+                try: os.kill(pid, signal.SIGKILL)
+                except OSError: pass
+    if sock:
+        try: os.unlink(sock)
+        except OSError: pass
+
 def main(argv):
     if len(argv) < 2:
         return fail("argv head")
@@ -176,8 +199,12 @@ def main(argv):
             shown[2] = "--text=<redacted>"
         with open(log, "a") as f:
             f.write(json.dumps({"argv": shown}) + "\n")
-    scenario = os.environ.get("FAKE_RDP_SCENARIO", "normal")
     state_path, state = load_state()
+    # State-file scenario overrides env per invocation (U7): after
+    # connect no CLI child runs, so tests flip drop/delay/etc by
+    # writing state["scenario"], which the socket server also reads.
+    scenario = state.get("scenario") or os.environ.get(
+        "FAKE_RDP_SCENARIO", "normal")
     if scenario == "delay" and sub == "screenshot":
         time.sleep(2)
     if sub == "cert":
@@ -194,12 +221,31 @@ def main(argv):
                 or not re.search(rb"(?m)^ClearTextPassword:s:.+$", body):
             print("Error: overlay must be 0600 with ClearTextPassword",
                   file=sys.stderr); return 1
+        _stop_rpc_server(state)
         state.update(daemon=True, credentials=True, connected=False,
                      failed=None)
-        print(f"daemon started at {os.environ.get('XDG_RUNTIME_DIR', '')}"
-              "/ironrdp-agent-0.sock")
+        sock = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
+                            f"ironrdp-agent-{os.getuid()}.sock")
+        if scenario != "rpc-down":
+            # Spawn the fake daemon socket server (U7): input/frames
+            # arrive there, not as CLI children.
+            server = os.path.join(os.path.dirname(
+                os.path.abspath(__file__)), "fake_agent_socket.py")
+            proc = subprocess.Popen(
+                [sys.executable, server, sock], env=dict(os.environ),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+            state["rpc_pid"] = proc.pid
+            state["rpc_socket"] = sock
+            for _ in range(200):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.01)
+        print(f"daemon started at {sock}")
     elif sub == "daemon":  # stop
+        _stop_rpc_server(state)
         if not state.get("daemon"):
+            save_state(state_path, state)
             print("Error: daemon is not running", file=sys.stderr); return 1
         state.update(daemon=False, credentials=False, connected=False,
                      failed=None)

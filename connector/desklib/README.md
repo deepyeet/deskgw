@@ -1,5 +1,5 @@
 # desklib (A1)
-Shared desktop ops: adapter (U1, +no-NLA xrdp vm-only, explicit input_level
+Shared desktop ops: adapter (U1/U7, +no-NLA xrdp vm-only, explicit input_level
 none/limited/full, cancellable Popen process-group runner, runtime-dir env),
 batch/wait (+ strict host batch schema), imaging (pixel diff/crop/JPEG via
 Pillow, fail-closed without it), SSH-tunnel VM target config.
@@ -13,7 +13,10 @@ config fingerprint, `daemon start --overlay <generated 0600 .rdp>` with
 ClearTextPassword read from the 0600 raw password file (overlay unlinked
 after start, password never in argv/logs), then `connect --no-prompt
 --no-auto-start --prop ...` fixed template, polling `status` report
-(state/frame/credentials loaded) until Connected+frame. screenshot via
-generated PNG path in runtime dir; input via mouse-move/mouse-button/
-wheel/key-scancode/type-unicode (96-char chunks); disconnect also stops
-the daemon.
+(state/frame/credentials loaded) until Connected+frame, then a socket
+RPC status must match it or connect fails RPC_INCOMPATIBLE (U7, no CLI
+typing fallback). Screenshot/input/status/wait go over the daemon Unix
+socket (agent_rpc.py: eight typed requests, golden-byte tested, peer
+uid checked before sending, typed text never in argv/logs/exceptions;
+typed daemon refusal = OP_NOT_SENT/TYPE_PARTIAL, lease kept).
+disconnect also stops the daemon.

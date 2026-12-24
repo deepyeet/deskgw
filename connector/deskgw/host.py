@@ -1096,6 +1096,8 @@ class HostService:
                    "error": result["error"], "epoch": result["epoch"],
                    "op_index": result.get("op_index"),
                    "op_ms": result.get("op_ms", [])}
+        if result.get("typed_chars") is not None:
+            outcome["typed_chars"] = result["typed_chars"]
         with self._batch_outcomes_lock:
             self._batch_outcomes[batch_id] = {
                 "state": "done", "outcome": outcome,
@@ -1311,6 +1313,7 @@ class HostService:
         return None
 
     def _batch_locked(self, doc, lease, sess, ctx=None, detail=False):
+        from desklib.adapter import InputNotSent
         from desklib.adapter import PolicyError as AdapterPolicyError
         from desklib.batch import redacted_batch_summary
         from desklib.imaging import ImagingUnavailable
@@ -1329,7 +1332,7 @@ class HostService:
             ctx.update(intent=True, epoch=sess["epoch"])
         started = self.clock()
         deadline = started + BATCH_DEADLINE_S
-        completed, error = 0, None
+        completed, error, typed_chars = 0, None, None
         op_index, op_ms = None, []
         attempted = False
         for index, op in enumerate(doc["ops"]):
@@ -1389,11 +1392,23 @@ class HostService:
                     error = "FRAME_UNREADABLE"
                     self._note_error(error, reason_for_error(e), e)
                 break
+            except InputNotSent as e:
+                # Typed daemon refusal (U7): the message was not
+                # queued (OP_NOT_SENT), or a later type chunk was
+                # refused after typed_chars were accepted
+                # (TYPE_PARTIAL). Stop the batch, keep session/lease.
+                if self._stopped(gen):
+                    error = "STOPPED"
+                else:
+                    error = e.code
+                    typed_chars = getattr(e, "typed_chars", None)
+                    self._note_error(error, reason_for_error(e), e)
+                break
             except AdapterPolicyError as e:
                 if self._stopped(gen):
                     error = "STOPPED"
                 elif getattr(adapter, "sent", True) is False:
-                    # Refused before any input child spawned: stop the
+                    # Refused before any input was sent: stop the
                     # batch, keep session and lease (U1).
                     error = "OP_REFUSED"
                     self._note_error(error, reason_for_error(e), e)
@@ -1450,6 +1465,8 @@ class HostService:
         result = {"completed_ops": completed, "error": error,
                   "shot_id": shot_id, "shot_sha256": shot_sha,
                   "epoch": sess["epoch"]}
+        if typed_chars is not None:
+            result["typed_chars"] = typed_chars
         if detail:
             result.update(op_index=op_index, op_ms=op_ms)
             if doc.get("batch_id"):
@@ -1462,6 +1479,8 @@ class HostService:
             "shot_sha256": shot_sha, "epoch": sess["epoch"],
             "lease_id": lease["lease_id"],
             "duration_ms": int((self.clock() - started) * 1000)}
+        if typed_chars is not None:
+            outcome_audit["typed_chars"] = typed_chars
         if doc.get("batch_id"):
             outcome_audit["batch_id"] = doc["batch_id"]
         self.gw.audit.append("batch_outcome", outcome_audit)

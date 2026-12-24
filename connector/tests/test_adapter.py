@@ -2,8 +2,10 @@ import hashlib, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from rdp_adapter import (ALLOWED_SUBCOMMANDS, CONNECT_PROPERTIES,
-    AdapterError, PolicyError, RdpAdapter, TargetConfig, check_type_text,
-    validate_chord)
+    AdapterError, InputNotSent, PolicyError, RdpAdapter, TargetConfig,
+    TypePartial, check_type_text, validate_chord)
+from desklib.agent_rpc import (RpcError, RpcTimeout, RpcTransportError,
+    StatusInfo)
 FAKE=Path(__file__).resolve().parents[1]/"fakes"/"fake_ironrdp_agent.py"
 SECRET="SENTINEL-PASSWORD-9f3"
 FORBIDDEN=("now","rail","clipboard","rdpdr","gw-forward","trust","remove-trust","untrust","cert","shell","exec","run")
@@ -11,6 +13,44 @@ def cfg(**kw):
     base=dict(target_id="juju-pc",host="juju-pc.tailnet",port=3389,username="yiyang",
         cert_fingerprint="a"*64,password_file=Path("/run/deskgw/juju.overlay"))
     base.update(kw); return TargetConfig(**base)
+
+class StubRpc:
+    """In-memory AgentRpc stand-in recording calls (U7 seam)."""
+    def __init__(self):
+        self.calls=[]; self.errors={}
+        self.status_info=StatusInfo(
+            state="Connected",destination="juju-pc.tailnet:3389",
+            width=1600,height=1000,credentials_loaded=True,
+            frame_number=42,session_id=1)
+        self.wait_info=None
+    def _call(self,name,*args,**kw):
+        self.calls.append((name,args,kw))
+        err=self.errors.get(name)
+        if isinstance(err,list):
+            err=err.pop(0) if err else None
+        if err is not None: raise err
+    def status(self,timeout_s=None):
+        self._call("status",timeout_s=timeout_s); return self.status_info
+    def wait_frame(self,after,timeout_ms,timeout_s=None):
+        self._call("wait_frame",after,timeout_ms,timeout_s=timeout_s)
+        return self.wait_info or self.status_info
+    def screenshot(self,timeout_s=None):
+        self._call("screenshot",timeout_s=timeout_s)
+        return (1600,1000,b"\x89PNGstub")
+    def mouse_move(self,x,y,timeout_s=None): self._call("mouse_move",x,y)
+    def mouse_button(self,button,pressed,timeout_s=None):
+        self._call("mouse_button",button,pressed)
+    def wheel(self,delta,horizontal,timeout_s=None):
+        self._call("wheel",delta,horizontal)
+    def key_batch(self,events,timeout_s=None):
+        self._call("key_batch",list(events))
+    def unicode_text(self,text,timeout_s=None):
+        self._call("unicode_text",text)
+def rpc_adapter(stub=None,runner=None,**cfgkw):
+    stub=stub or StubRpc()
+    a=RdpAdapter(Path("/bin/x"),cfg(**cfgkw),runner=runner,
+        rpc_factory=lambda path,timeout,on_socket: stub)
+    return a,stub
 
 class AllowlistTests(unittest.TestCase):
     def setUp(self): self.a=RdpAdapter(Path("/bin/ironrdp-agent"),cfg())
@@ -93,11 +133,17 @@ class AllowlistTests(unittest.TestCase):
         with self.assertRaises(PolicyError): self.a.type_text("hello")
         with self.assertRaises(PolicyError): self.a._build_argv("type-unicode","--text=hi")
     def test_host_allow_type_and_vm_profile(self):
-        host=RdpAdapter(Path("/bin/x"),cfg(allow_type=True))
-        host._build_argv("type-unicode","--text=hi")
+        host,stub=rpc_adapter(allow_type=True)
+        host.type_text("hi")
+        self.assertEqual([c[0] for c in stub.calls],["unicode_text"])
         with self.assertRaises(PolicyError): host.key("ctrl+s")  # allow_type != keys
-        vm=RdpAdapter(Path("/bin/x"),cfg(profile="vm"))
-        vm._build_argv("type-unicode","--text=hi"); vm._validate_chord("ctrl+s")
+        vm,stub=rpc_adapter(profile="vm")
+        vm.type_text("hi"); vm._validate_chord("ctrl+s")
+        # U7: no CLI typing path exists to fall back to.
+        for sub in ("type-unicode","key-scancode","mouse-move",
+                    "mouse-button","wheel","screenshot","wait-frame"):
+            with self.assertRaises(PolicyError,msg=sub):
+                vm._build_argv(sub)
     # Finding 5: binary absolute + pin
     def test_binary_absolute_and_pin(self):
         with self.assertRaises(PolicyError): RdpAdapter(Path("ironrdp-agent"),cfg())
@@ -109,21 +155,16 @@ class AllowlistTests(unittest.TestCase):
             with self.assertRaises(PolicyError): RdpAdapter(b,cfg(),binary_sha256="xyz")
     # Finding 8: wait_frame timeout alignment (runner captures timeout)
     def test_wait_frame_timeout_aligned(self):
-        seen={}
-        class P:
-            returncode=0
-            def __init__(self,out): self.stdout=out; self.stderr=b""
-        def runner(argv,stdin,timeout):
-            seen.setdefault("argv",[]).append(argv)
-            if argv[1]=="status":
-                return P(b"state: Connected\ndestination: h:3389\nframe: 6\ncredentials loaded: true\n")
-            seen["t"]=timeout
-            return P(b"state: Connected\nframe: 7\ncredentials loaded: true\n")
-        a=RdpAdapter(Path("/bin/x"),cfg(),timeout_s=1.0,runner=runner)
+        # Socket timeout is slice+grace (U4 review over RPC, U7):
+        # a 30s wait gets >=35s before the daemon is called hung.
+        a,stub=rpc_adapter()
+        stub.status_info=StatusInfo(state="Connected",frame_number=6)
+        stub.wait_info=StatusInfo(state="Connected",frame_number=7)
+        a._timeout=1.0
         self.assertEqual(a.wait_frame(30000),7)
-        self.assertGreaterEqual(seen["t"],35.0)
-        self.assertEqual(seen["argv"][1][1:],
-            ["wait-frame","--after-frame","6","--timeout-ms","30000"])
+        name,args,kw=stub.calls[-1]
+        self.assertEqual((name,args),("wait_frame",(6,30000)))
+        self.assertGreaterEqual(kw["timeout_s"],35.0)
     # Finding 4: password file checks at connect
     def test_password_file_checks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -159,8 +200,8 @@ class AllowlistTests(unittest.TestCase):
                    lambda:none.type_text("x"),lambda:none.key("enter"),
                    lambda:none.scroll(1,1,0,1),lambda:none.drag(1,1,2,2)):
             with self.assertRaises(PolicyError): fn()
-        full=RdpAdapter(Path("/bin/x"),cfg(input_level="full"))
-        full._build_argv("type-unicode","--text=hi")
+        full,stub=rpc_adapter(input_level="full")
+        full.type_text("hi")
         full._validate_chord("ctrl+s"); full._validate_chord("alt+tab")
         full._validate_chord("backspace")
         for chord in ("win+r","meta","super+l","ctrl+win"):
@@ -173,17 +214,11 @@ class AllowlistTests(unittest.TestCase):
 
 class SentAndValidationU1Tests(unittest.TestCase):
     """U1: validate_chord/check_type_text are the one rule set;
-    RdpAdapter.sent is False at op start, True once an input child
-    is spawned, so a refusal before spawn is distinguishable."""
+    RdpAdapter.sent is False at op start, True once an input message
+    is being sent, so a refusal before sending is distinguishable."""
     def _adapter(self):
-        calls=[]
-        class P:
-            returncode=0; stdout=b""; stderr=b""
-        def runner(argv,stdin,timeout):
-            calls.append(argv[1:])
-            return P()
-        a=RdpAdapter(Path("/bin/x"),cfg(profile="vm"),runner=runner)
-        return a,calls
+        a,stub=rpc_adapter(profile="vm")
+        return a,stub.calls
     def test_refused_ops_spawn_nothing_and_sent_stays_false(self):
         a,calls=self._adapter()
         for fn in (lambda:a.key("escape"),lambda:a.key("f5"),
@@ -193,8 +228,8 @@ class SentAndValidationU1Tests(unittest.TestCase):
                    lambda:a.click(-1,0)):
             with self.assertRaises(PolicyError): fn()
             self.assertFalse(a.sent)
-        self.assertEqual(calls,[])  # no partial typing, no input child
-    def test_sent_true_once_input_spawned_and_reset_next_op(self):
+        self.assertEqual(calls,[])  # no partial typing, nothing sent
+    def test_sent_true_once_input_sent_and_reset_next_op(self):
         a,calls=self._adapter()
         self.assertFalse(a.sent)
         a.key("ctrl+s"); self.assertTrue(a.sent)
@@ -253,10 +288,14 @@ class ReasonU2Tests(unittest.TestCase):
         def runner(argv,stdin,timeout):
             raise OSError(13,"Permission denied")
         a=RdpAdapter(Path("/nonexistent/agent"),cfg(profile="vm"),runner=runner)
-        with self.assertRaises(AdapterError) as cm: a.status()
+        with self.assertRaises(AdapterError) as cm:
+            a._run(a._build_argv("status"))
         self.assertEqual(cm.exception.reason,"BINARY_UNREADABLE")
+        # Socket input failure: CLI_ERROR, typed text never in error.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["unicode_text"]=RpcTransportError("daemon socket unavailable")
         with self.assertRaises(AdapterError) as cm: a.type_text("secret")
-        self.assertEqual(cm.exception.reason,"BINARY_UNREADABLE")
+        self.assertEqual(cm.exception.reason,"CLI_ERROR")
         self.assertNotIn("secret",str(cm.exception))
     def test_pin_check_lstats_before_reading(self):
         with tempfile.TemporaryDirectory() as td:
@@ -273,13 +312,13 @@ class ReasonU2Tests(unittest.TestCase):
     def test_cli_failure_reasons_by_subcommand(self):
         import subprocess as sp
         for sub,want in (("cert","CERT_TRUST"),("connect","CONNECT_REJECTED"),
-                         ("screenshot","CLI_ERROR")):
+                         ("disconnect","CLI_ERROR")):
             a=self._runner_adapter(fail_sub=sub)
             with self.assertRaises(AdapterError,msg=sub) as cm:
                 a._run(a._build_argv(sub,*(
                     ("trust",a._cfg.endpoint,a._cfg.fingerprint) if sub=="cert"
                     else a._connect_args() if sub=="connect"
-                    else (a._generated_path("shot","png"),))))
+                    else ())))
             self.assertEqual(cm.exception.reason,want,msg=sub)
         # daemon start
         a=self._runner_adapter(fail_sub="daemon")
@@ -294,6 +333,8 @@ class ReasonU2Tests(unittest.TestCase):
         with self.assertRaises(AdapterError) as cm:
             a._run(a._connect_argv())
         self.assertEqual(cm.exception.reason,"CONNECT_TIMEOUT")
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["mouse_move"]=RpcTimeout("timed out",sent=True)
         with self.assertRaises(AdapterError) as cm:
             a.move(1,1)
         self.assertEqual(cm.exception.reason,"CLI_ERROR")
@@ -301,41 +342,37 @@ class ReasonU2Tests(unittest.TestCase):
 
 
 class FrameNumberU4Tests(unittest.TestCase):
-    """U4: frame_number() -> int|None; wait_frame_after() -> int|None
-    on timeout, raises when the session ended (message text is the
-    only discriminator)."""
-    def _adapter(self, runner):
-        return RdpAdapter(Path("/bin/x"),cfg(),timeout_s=1.0,runner=runner)
+    """U4/U7: frame_number() -> int|None over RPC status;
+    wait_frame_after() -> int|None on the daemon's typed timeout,
+    raises when the session ended (message text is the only
+    discriminator) and on socket slice+grace expiry (hung daemon)."""
     def test_frame_number_connected_and_none_cases(self):
-        class P:
-            returncode=0
-            def __init__(self,out=b"",err=b""): self.stdout=out; self.stderr=err
-        a=self._adapter(lambda argv,stdin,t: P(
-            b"state: Connected\nframe: 42\ncredentials loaded: true\n"))
+        a,stub=rpc_adapter()
         self.assertEqual(a.frame_number(),42)
-        a=self._adapter(lambda argv,stdin,t: P(b"state: NoSession\n"))
+        stub.status_info=StatusInfo(state="NoSession")
         self.assertIsNone(a.frame_number())
-        a=self._adapter(lambda argv,stdin,t: P(b"state: Connected\n"))
+        stub.status_info=StatusInfo(state="Connected")  # no frame
         self.assertIsNone(a.frame_number())
-        def boom(argv,stdin,t): raise OSError("no daemon")
-        self.assertIsNone(self._adapter(boom).frame_number())
+        stub.errors["status"]=RpcTransportError("no daemon")
+        self.assertIsNone(a.frame_number())
     def test_wait_frame_after_newer_timeout_and_ended(self):
-        class P:
-            def __init__(self,rc=0,out=b"",err=b""):
-                self.returncode=rc; self.stdout=out; self.stderr=err
-        a=self._adapter(lambda argv,stdin,t: P(
-            out=b"state: Connected\nframe: 7\n"))
+        a,stub=rpc_adapter()
+        stub.wait_info=StatusInfo(state="Connected",frame_number=7)
         self.assertEqual(a.wait_frame_after(6,1000),7)
         self.assertIsNone(a.wait_frame_after(7,1000))  # not newer
-        a=self._adapter(lambda argv,stdin,t: P(
-            rc=1,err=b"Error: timed out waiting for frame"))
+        stub.errors["wait_frame"]=RpcError(
+            "Unavailable","frame wait timed out at frame 6")
         self.assertIsNone(a.wait_frame_after(6,1000))
-        a=self._adapter(lambda argv,stdin,t: P(
-            rc=1,err=b"Error: session ended while waiting"))
+        stub.errors["wait_frame"]=RpcError(
+            "Unavailable","session ended at frame 6")
         with self.assertRaises(AdapterError):
             a.wait_frame_after(6,1000)
-        a=self._adapter(lambda argv,stdin,t: P(
-            out=b"state: Disconnected\nframe: 7\n"))
+        stub.errors["wait_frame"]=RpcError(
+            "Unavailable","no active session")
+        with self.assertRaises(AdapterError):
+            a.wait_frame_after(6,1000)
+        del stub.errors["wait_frame"]
+        stub.wait_info=StatusInfo(state="Disconnected",frame_number=7)
         with self.assertRaises(AdapterError):
             a.wait_frame_after(6,1000)
         with self.assertRaises(PolicyError):
@@ -343,25 +380,21 @@ class FrameNumberU4Tests(unittest.TestCase):
         with self.assertRaises(PolicyError):
             a.wait_frame_after(6,60001)
     def test_wait_frame_daemon_hang_slice_plus_grace_raises(self):
-        # U4 review 6: proc timeout is slice+grace (not the 30s
-        # connect timeout) and exceeding it raises AdapterTimeout
-        # instead of returning None as if the daemon had answered
-        # "timed out" -- a hung daemon must not read as no-new-frame.
-        import subprocess as sp
+        # U4 review 6 over RPC (U7): socket timeout is slice+grace
+        # (not the 30s connect timeout) and exceeding it raises
+        # AdapterTimeout instead of returning None as if the daemon
+        # had answered "timed out" -- a hung daemon must not read as
+        # no-new-frame.
         from rdp_adapter import AdapterTimeout
-        seen={}
-        def hang(argv,stdin,timeout):
-            seen["t"]=timeout
-            raise sp.TimeoutExpired(argv,timeout)
-        a=RdpAdapter(Path("/bin/x"),cfg(),timeout_s=30.0,runner=hang)
+        a,stub=rpc_adapter()
+        a._timeout=30.0
+        stub.errors["wait_frame"]=RpcTimeout("timed out",sent=True)
         with self.assertRaises(AdapterTimeout):
             a.wait_frame_after(6,250)
-        self.assertAlmostEqual(seen["t"],5.25)
-        # The daemon's own timeout reply still returns None.
-        class P:
-            returncode=1; stdout=b""
-            stderr=b"Error: frame wait timed out at frame 6"
-        a=self._adapter(lambda argv,stdin,t: P())
+        self.assertAlmostEqual(stub.calls[-1][2]["timeout_s"],5.25)
+        # The daemon's own typed timeout reply still returns None.
+        stub.errors["wait_frame"]=RpcError(
+            "Unavailable","frame wait timed out at frame 6")
         self.assertIsNone(a.wait_frame_after(6,250))
 
 class FakeIntegrationTests(unittest.TestCase):
@@ -370,23 +403,50 @@ class FakeIntegrationTests(unittest.TestCase):
         self.log=td/"log.jsonl"
         os.environ.update(FAKE_RDP_STATE=str(td/"s.json"),FAKE_RDP_LOG=str(self.log),FAKE_RDP_SCENARIO="normal")
         pw=td/"overlay"; pw.write_text(SECRET); os.chmod(pw,0o600)
+        self.pw=pw
         self.a=RdpAdapter(FAKE,cfg(password_file=pw,profile="vm"),timeout_s=5,allow_fake_env=True)
     def tearDown(self):
+        try: self.a.disconnect()  # stops fake daemon + socket server
+        except Exception: pass
         for k in list(os.environ):
             if k.startswith("FAKE_RDP_"): del os.environ[k]
         self.tmp.cleanup()
+    def entries(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()]
     def recorded(self):
-        return [json.loads(l)["argv"] for l in self.log.read_text().splitlines()]
+        return [e["argv"] for e in self.entries() if "argv" in e]
+    def rpc_recorded(self):
+        return [e for e in self.entries() if "rpc" in e]
+    def set_scenario(self,name):
+        # After connect no CLI child runs to inherit a new env value;
+        # the socket server reads scenario from the state file (U7).
+        path=Path(os.environ["FAKE_RDP_STATE"])
+        state=json.load(open(path)) if path.exists() else {}
+        state["scenario"]=name
+        tmp=path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state)); os.replace(tmp,path)
     def test_happy_path_and_no_secrets_in_argv(self):
         self.a.connect(); self.assertEqual(self.a.status(),"ready")
         self.assertTrue(self.a.screenshot().startswith(b"\x89PNG"))
+        frame=self.a.frame_number()
         self.a.click(10,10); self.a.key("ctrl+s"); self.a.type_text("hello")
-        self.assertGreaterEqual(self.a.wait_frame(1000),0); self.a.disconnect()
+        self.assertGreater(self.a.wait_frame_after(frame,1000),frame)
+        self.a.disconnect()
         for argv in self.recorded():
             self.assertIn(argv[1],ALLOWED_SUBCOMMANDS)
             self.assertNotIn("--target",argv)
             self.assertNotIn(SECRET," ".join(argv))
-            self.assertNotIn("hello"," ".join(argv))  # fake log redacts type text
+        # U7: no input child processes during the batch; input and
+        # frames are socket RPC, typed text nowhere in the log.
+        self.assertTrue({argv[1] for argv in self.recorded()}
+            <= {"daemon","cert","connect","status","disconnect"})
+        rpc=[e["rpc"] for e in self.rpc_recorded()]
+        for name in ("mouse_move","mouse_button","key_batch",
+                     "unicode_text","screenshot","wait_frame"):
+            self.assertIn(name,rpc)
+        log_text=self.log.read_text()
+        self.assertNotIn(SECRET,log_text)
+        self.assertNotIn("hello",log_text)
         subs=[argv[1] for argv in self.recorded()]
         self.assertEqual(subs[:4],["daemon","cert","daemon","status"])
         self.assertIn("connect",subs)
@@ -401,22 +461,23 @@ class FakeIntegrationTests(unittest.TestCase):
         self.assertEqual(self.a.frame_number(),n)
         self.a.click(10,10)
         self.assertGreater(self.a.frame_number(),n)
-        os.environ["FAKE_RDP_SCENARIO"]="wait-timeout"
+        self.set_scenario("wait-timeout")
         self.assertIsNone(self.a.wait_frame_after(self.a.frame_number(),100))
         self.a.disconnect()
         self.assertIsNone(self.a.frame_number())
     def test_drop_surfaces_error(self):
-        self.a.connect(); os.environ["FAKE_RDP_SCENARIO"]="drop"
+        self.a.connect(); self.set_scenario("drop")
         with self.assertRaises(AdapterError): self.a.screenshot()
     def test_delay_times_out(self):
-        self.a.connect(); os.environ["FAKE_RDP_SCENARIO"]="delay"; self.a._timeout=0.3
+        self.a.connect(); self.set_scenario("delay"); self.a._timeout=0.3
         with self.assertRaises(AdapterError): self.a.screenshot()
     def test_type_chunking_and_status_shapes(self):
         self.a.connect()
-        self.a.type_text("x"*200)  # 96+96+8 chunks, none over the CLI limit
-        chunks=[argv for argv in self.recorded() if argv[1]=="type-unicode"]
-        self.assertEqual(len(chunks),3)
-        os.environ["FAKE_RDP_SCENARIO"]="status-closed"
+        self.a.type_text("x"*200)  # 96+96+8 chunks, none over the limit
+        chunks=[e["text_len"] for e in self.rpc_recorded()
+                if e["rpc"]=="unicode_text"]
+        self.assertEqual(chunks,[96,96,8])
+        self.set_scenario("status-closed")
         self.assertEqual(self.a.status(),"closed")
         self.a.disconnect()
     def test_password_newline_rejected_and_overlay_not_left(self):
@@ -428,14 +489,16 @@ class FakeIntegrationTests(unittest.TestCase):
             self.assertEqual(list(Path(td).glob("overlay-*.rdp")),[])
     def test_hyphen_text_and_scroll_notches(self):
         self.a.connect()
-        self.a.type_text("- item --help")
-        chunks=[argv for argv in self.recorded() if argv[1]=="type-unicode"]
-        self.assertEqual(chunks[-1][2],"--text=<redacted>")  # log redaction
+        self.a.type_text("- item --help")  # no argv: no flag smuggling
+        chunks=[e["text_len"] for e in self.rpc_recorded()
+                if e["rpc"]=="unicode_text"]
+        self.assertEqual(chunks,[len("- item --help")])
+        self.assertNotIn("--help",self.log.read_text())
         self.a.scroll(10,10,2,-3)
-        wheels=[argv[2:] for argv in self.recorded() if argv[1]=="wheel"]
-        # dy=-3 up: three +120; dx=2 right: two +120 --horizontal
-        self.assertEqual(wheels,[["--delta","120"]]*3
-                         +[["--delta","120","--horizontal"]]*2)
+        wheels=[(e["delta"],e["horizontal"]) for e in self.rpc_recorded()
+                if e["rpc"]=="wheel"]
+        # dy=-3 up: three +120 vertical; dx=2 right: two +120 horizontal
+        self.assertEqual(wheels,[(120,False)]*3+[(120,True)]*2)
         self.a.disconnect()
     def test_connect_slow_polls_to_ready(self):
         os.environ["FAKE_RDP_SCENARIO"]="connect-slow"
@@ -450,7 +513,7 @@ class FakeIntegrationTests(unittest.TestCase):
         self.a.disconnect()  # idempotent teardown
     def test_disconnect_fail_still_verified_teardown(self):
         self.a.connect()
-        os.environ["FAKE_RDP_SCENARIO"]="disconnect-fail"
+        self.set_scenario("disconnect-fail")
         self.a.disconnect()  # session disconnect fails, daemon stop confirms
         state=json.load(open(os.environ["FAKE_RDP_STATE"]))
         self.assertFalse(state.get("daemon"))
@@ -461,19 +524,48 @@ class FakeIntegrationTests(unittest.TestCase):
         with self.assertRaises(AdapterError): self.a.connect()
         self.a.disconnect()  # teardown still allowed
     def test_release_after_failed_press(self):
-        calls=[]
-        class P:
-            def __init__(self,rc): self.returncode=rc; self.stdout=b""; self.stderr=b""
-        def runner(argv,stdin,timeout):
-            calls.append(argv[1:])
-            # fail the 's' press (0x1F true), succeed everything else
-            if argv[1]=="key-scancode" and "0x1F" in argv and "true" in argv:
-                return P(1)
-            return P(0)
-        a=RdpAdapter(Path("/bin/x"),cfg(profile="vm"),runner=runner)
-        with self.assertRaises(AdapterError): a.key("ctrl+s")
-        releases=[c for c in calls if c[0]=="key-scancode" and "false" in c]
-        self.assertEqual(len(releases),2)  # s and ctrl both released
+        # Button press fails outcome-unknown: release still runs and
+        # the original error stays primary. Chord is one atomic
+        # KeyBatch: a typed refusal pressed nothing, no releases.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["mouse_button"]=[
+            RpcTransportError("broken",sent=True),None]
+        with self.assertRaises(AdapterError): a.click(1,1)
+        self.assertEqual([c[0] for c in stub.calls],
+                         ["mouse_move","mouse_button","mouse_button"])
+        self.assertEqual(stub.calls[-1][1],("left",False))
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["key_batch"]=RpcError(
+            "Unavailable","session input channel is full")
+        with self.assertRaises(InputNotSent): a.key("ctrl+s")
+        self.assertEqual(len(stub.calls),1)
+        self.assertEqual(stub.calls[0][1][0],
+            [("scancode",0x1D,True),("scancode",0x1F,True),
+             ("scancode",0x1F,False),("scancode",0x1D,False)])
+    def test_compat_check_mismatch_down_and_no_frame(self):
+        # U7: RPC status must decode and match the CLI's, or connect
+        # fails RPC_INCOMPATIBLE with the daemon stopped -- and no
+        # fallback to CLI typing.
+        for scenario in ("rpc-mismatch","rpc-down","rpc-no-frame"):
+            os.environ["FAKE_RDP_SCENARIO"]=scenario
+            self.a=RdpAdapter(FAKE,cfg(password_file=self.pw,profile="vm"),
+                              timeout_s=5,allow_fake_env=True)
+            with self.assertRaises(AdapterError,msg=scenario) as cm:
+                self.a.connect()
+            self.assertEqual(cm.exception.reason,"RPC_INCOMPATIBLE",scenario)
+            state=json.load(open(os.environ["FAKE_RDP_STATE"]))
+            self.assertFalse(state.get("daemon"),scenario)
+            self.assertFalse(state.get("credentials"),scenario)
+            self.a.disconnect()  # idempotent teardown
+    def test_input_refused_and_type_partial(self):
+        self.a.connect(); self.set_scenario("input-refused")
+        with self.assertRaises(InputNotSent): self.a.click(10,10)
+        with self.assertRaises(InputNotSent): self.a.type_text("hello")
+        self.set_scenario("type-partial")
+        with self.assertRaises(TypePartial) as cm:
+            self.a.type_text("x"*200)
+        self.assertEqual(cm.exception.typed_chars,96)
+        self.a.disconnect()
     def test_daemon_start_failure_stops_daemon(self):
         calls=[]
         class P:

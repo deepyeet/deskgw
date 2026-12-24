@@ -1,4 +1,4 @@
-"""desklib adapter: typed, positive-allowlist ironrdp-agent 0.2.0 CLI wrapper.
+"""desklib adapter: ironrdp-agent 0.2.0 CLI for lifecycle, daemon socket for ops.
 
 Real 0.2.0 CLI (verified against the pinned binary's --help-agent and by
 probing it on the Pi, 2026-12-24; the pre-U0 invented shapes --target,
@@ -22,14 +22,17 @@ probing it on the Pi, 2026-12-24; the pre-U0 invented shapes --target,
 - `status` prints `state: X` / `destination:` / `detail:` / `frame: N` /
   `credentials loaded: bool`. status() normalizes to
   ready/connecting/closed/failed.
-- `screenshot PATH` writes a PNG file and prints `wrote PATH (WxH, N
-  bytes)`; screenshot() uses a generated 0600 path in the runtime dir,
-  reads it back capped, and unlinks it.
-- Input: mouse-move/mouse-button/wheel/key-scancode/type-unicode
-  (<=96 chars per call, chunked). Typed text therefore transits argv of
-  a short-lived child -- the only typing path the real CLI offers; it is
-  never logged by this adapter and the fake redacts it from its log.
-- `wait-frame --after-frame N --timeout-ms M` prints the status report.
+- Screenshot, input, status and wait-frame go over the daemon Unix
+  socket (U7, desklib.agent_rpc: eight typed requests, peer uid
+  checked before sending, no generic send). Typed text therefore
+  never transits child argv, logs or exceptions. The CLI keeps only
+  daemon/cert/connect/disconnect plus status for the connect poll;
+  after the CLI poll reports Connected, an RPC status must decode
+  and match it (destination, credentials, frame, size) or connect
+  fails RPC_INCOMPATIBLE -- there is no fallback to CLI typing.
+  A typed daemon error reply means the message was not queued
+  (InputNotSent / TypePartial, lease kept by the host); a timeout or
+  broken connection after sending is outcome-unknown.
 - disconnect() ends the session and stops the daemon (verified teardown;
   credentials leave daemon memory). An already-running daemon retains
   its startup overlay, so connect() stops any prior daemon first.
@@ -38,6 +41,9 @@ Security model (DESIGN-opus.md I1-I5, DESIGN-RDP):
 - Only subcommands in ALLOWED_SUBCOMMANDS, each with an exact argument
   shape validated in _build_argv. No flag smuggling: unexpected flags,
   extra args, or out-of-range values raise PolicyError before exec.
+  Socket input is validated the same way before sending (coords,
+  button, chord allowlist, type text) and agent_rpc exposes no other
+  daemon operation.
 - Input level explicit: "none" = no input path (host view lease),
   "limited" = legacy host profile (click/drag/scroll, Enter/Esc/Tab/
   Space/arrows/PgUp/PgDn, typing only with allow_type=True),
@@ -55,14 +61,16 @@ Security model (DESIGN-opus.md I1-I5, DESIGN-RDP):
 """
 from __future__ import annotations
 import hashlib, os, re, secrets, signal, stat, subprocess, tempfile
-import threading, time
+import socket, threading, time
 from dataclasses import dataclass
 from pathlib import Path
+from .agent_rpc import AgentRpc, RpcError, RpcTimeout, RpcTransportError
 
+# U7: lifecycle only. Screenshot/input/status/wait are socket RPC;
+# the input CLI subcommands are deliberately not allowlisted, so
+# typed text can never fall back into child argv.
 ALLOWED_SUBCOMMANDS = frozenset({
-    "connect", "disconnect", "status", "screenshot", "daemon", "cert",
-    "mouse-move", "mouse-button", "wheel", "type-unicode",
-    "key-scancode", "wait-frame"})
+    "connect", "disconnect", "status", "daemon", "cert"})
 CONNECT_PROPERTIES = ("full address", "username", "domain", "desktopwidth",
     "desktopheight", "redirectclipboard", "drivestoredirect",
     "redirectprinters", "redirectcomports", "redirectsmartcards",
@@ -76,7 +84,7 @@ ALLOWED_KEYS = frozenset({"ctrl", "alt", "shift", "enter", "esc", "tab",
 HOST_ALLOWED_KEYS = frozenset({"enter", "esc", "tab", "space", "up", "down",
     "left", "right", "pageup", "pagedown"})
 # PS/2 set-1 scancodes; extended keys carry the 0xE0 prefix in the high
-# byte, which key-scancode accepts as a u16 (probed: 0xE048 parses).
+# byte; the daemon KeyBatch scancode is a u16 (0xE048 etc).
 KEY_SCANCODES = {
     "esc": 0x01, "backspace": 0x0E, "tab": 0x0F, "enter": 0x1C,
     "ctrl": 0x1D, "shift": 0x2A, "alt": 0x38, "space": 0x39,
@@ -100,17 +108,18 @@ _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _GENERATED_RE = re.compile(r"^(overlay|shot)-[0-9a-f]{16}\.(rdp|png)$")
 MAX_SCREENSHOT_BYTES = 33554432
 MAX_TYPE_CHARS = 4096
-TYPE_CHUNK_CHARS = 96  # type-unicode hard limit in 0.2.0
+TYPE_CHUNK_CHARS = 96  # UnicodeText hard limit in 0.2.0
 WHEEL_NOTCH = 120      # RDP wheel delta per notch; scroll dx/dy are notches
-WAIT_FRAME_GRACE_S = 5.0  # child startup/IPC grace past a wait slice
-_STATE_MAP = {"connected": "ready", "connecting": "connecting",
-              "nosession": "closed", "disconnected": "closed",
-              "failed": "failed"}
+WAIT_FRAME_GRACE_S = 5.0  # socket grace past a wait slice (U4/U7)
+_STATE_MAP = {"Connected": "ready", "Connecting": "connecting",
+              "NoSession": "closed", "Disconnected": "closed",
+              "Disconnecting": "closed", "Failed": "failed"}
 
 REASON_CODES = frozenset({
     "BINARY_PIN_MISMATCH", "BINARY_UNREADABLE", "PASSWORD_FILE",
     "DAEMON_START", "CERT_TRUST", "CONNECT_REJECTED", "CONNECT_TIMEOUT",
-    "CLI_ERROR", "DESKLIB_MISSING", "PILLOW_MISSING", "UNKNOWN"})
+    "CLI_ERROR", "DESKLIB_MISSING", "PILLOW_MISSING", "RPC_INCOMPATIBLE",
+    "UNKNOWN"})
 
 class AdapterError(Exception):
     """reason (U2) is the only part safe to show over HTTP: a fixed code
@@ -123,9 +132,22 @@ class AdapterTimeout(AdapterError):
     """Op timed out: outcome unknown, caller must not retry blindly."""
 class PolicyError(AdapterError):
     """Requested operation is outside the positive allowlist."""
-
-INPUT_SUBCOMMANDS = frozenset({
-    "mouse-move", "mouse-button", "wheel", "type-unicode", "key-scancode"})
+class InputNotSent(AdapterError):
+    """Typed daemon error reply (U7): the input message was refused
+    before queueing, so the op (or its remaining messages) definitely
+    did not reach the session. The host reports OP_NOT_SENT and
+    keeps the lease. `code` is the host result code."""
+    code = "OP_NOT_SENT"
+    def __init__(self, message="input not sent"):
+        super().__init__(message, reason="CLI_ERROR")
+class TypePartial(InputNotSent):
+    """A later type chunk was refused (U7): `typed_chars` characters
+    were accepted before the refusal. Host reports TYPE_PARTIAL with
+    the count and keeps the lease."""
+    code = "TYPE_PARTIAL"
+    def __init__(self, typed_chars):
+        super().__init__(f"type refused after {typed_chars} chars")
+        self.typed_chars = typed_chars
 
 def validate_chord(chord, level):
     """One chord rule set for RdpAdapter and validate_host_batch (U1):
@@ -256,7 +278,8 @@ def _cli_failure_reason(argv):
 
 class RdpAdapter:
     def __init__(self, binary, config, timeout_s=30.0, runner=None,
-                 binary_sha256=None, allow_fake_env=False, runtime_dir=None):
+                 binary_sha256=None, allow_fake_env=False, runtime_dir=None,
+                 rpc_factory=None):
         binary = Path(binary)
         if not binary.is_absolute():
             raise PolicyError("binary must be absolute path", reason="BINARY_UNREADABLE")
@@ -305,12 +328,20 @@ class RdpAdapter:
         self._owned_runtime_dir = None
         self._proc = None; self._proc_lock = threading.Lock()
         # U1: False when an input op starts, True once its first input
-        # child is spawned. Lets the gateway tell "refused before any
-        # input" (OP_REFUSED, lease kept) from "may have been delivered"
-        # (OUTCOME_UNKNOWN, lease revoked).
+        # message is being sent. Lets the gateway tell "refused before
+        # any input" (OP_REFUSED, lease kept) from "may have been
+        # delivered" (OUTCOME_UNKNOWN, lease revoked). A typed daemon
+        # refusal is InputNotSent instead (U7, also lease kept).
         self.sent = False
         self._cancelled = threading.Event()
         self._tls = threading.local()
+        # U7 socket RPC. rpc_factory(path, timeout_s, on_socket) is the
+        # test seam; the client is built lazily once the runtime dir
+        # (and therefore the socket path) is settled.
+        self._rpc_factory = rpc_factory
+        self._rpc_client = None
+        self._rpc_sock = None
+        self._rpc_lock = threading.Lock()
 
     # -- runtime dir -----------------------------------------------------
     def _ensure_runtime_dir(self, create=False):
@@ -346,11 +377,8 @@ class RdpAdapter:
         if subcommand not in ALLOWED_SUBCOMMANDS:
             raise PolicyError(f"subcommand not allowlisted: {subcommand}")
         for a in args:
-            if not isinstance(a, str) or "\x00" in a:
-                raise PolicyError("control character in argument")
-            # Typed text may carry \n/\t; every other argument may not
-            # carry control characters at all.
-            if subcommand != "type-unicode" and any(ord(c) < 32 for c in a):
+            if not isinstance(a, str) or "\x00" in a \
+                    or any(ord(c) < 32 for c in a):
                 raise PolicyError("control character in argument")
         self._validate_shape(subcommand, args)
         return [self._binary, subcommand, *args]
@@ -362,8 +390,6 @@ class RdpAdapter:
             raise PolicyError(f"{name} out of range")
 
     def _validate_shape(self, sub, args):
-        self._check_input_allowed(sub)
-        w, h = self._cfg.width, self._cfg.height
         if sub == "daemon":
             if args == ("stop",):
                 pass
@@ -379,63 +405,15 @@ class RdpAdapter:
                 raise PolicyError("connect must match fixed --no-prompt --prop template")
         elif sub in ("disconnect", "status"):
             if args: raise PolicyError(f"{sub} takes no arguments")
-        elif sub == "screenshot":
-            if len(args) != 1: raise PolicyError("screenshot takes one generated path")
-            self._check_generated_path(args[0], "shot", "png")
-        elif sub == "mouse-move":
-            if len(args) != 4 or args[0] != "--x" or args[2] != "--y":
-                raise PolicyError("mouse-move shape is --x X --y Y")
-            self._int_arg(args[1], "x", 0, w - 1); self._int_arg(args[3], "y", 0, h - 1)
-        elif sub == "mouse-button":
-            if len(args) != 4 or args[0] != "--button" or args[2] != "--pressed":
-                raise PolicyError("mouse-button shape is --button B --pressed true|false")
-            if args[1] not in ("left", "right", "middle"):
-                raise PolicyError("bad button")
-            if args[3] not in ("true", "false"):
-                raise PolicyError("bad pressed")
-        elif sub == "wheel":
-            if len(args) not in (2, 3) or args[0] != "--delta" \
-                    or (len(args) == 3 and args[2] != "--horizontal"):
-                raise PolicyError("wheel shape is --delta N [--horizontal]")
-            if args[1] not in (str(WHEEL_NOTCH), str(-WHEEL_NOTCH)):
-                raise PolicyError("wheel delta must be one notch (+/-120)")
-        elif sub == "type-unicode":
-            # Single --text=<chunk> argument: a separate value starting
-            # with "-" would be parsed as a flag by the real CLI
-            # (no allow_hyphen_values), and "--help" would exit 0
-            # having typed nothing.
-            if len(args) != 1 or not args[0].startswith("--text="):
-                raise PolicyError("type-unicode shape is --text=TEXT")
-            self._check_type_allowed()
-            text = args[0][len("--text="):]
-            if not 1 <= len(text) <= TYPE_CHUNK_CHARS:
-                raise PolicyError("type chunk must be 1..96 chars")
-            check_type_text(text)
-        elif sub == "key-scancode":
-            if len(args) != 4 or args[0] != "--scancode" or args[2] != "--pressed":
-                raise PolicyError("key-scancode shape is --scancode 0xN --pressed true|false")
-            if args[1] not in {f"0x{code:X}" for code in KEY_SCANCODES.values()}:
-                raise PolicyError("scancode not allowlisted")
-            if args[3] not in ("true", "false"):
-                raise PolicyError("bad pressed")
-            if self._cfg.input_level == "limited":
-                allowed = {f"0x{KEY_SCANCODES[k]:X}" for k in HOST_ALLOWED_KEYS}
-                if args[1] not in allowed:
-                    raise PolicyError("scancode not allowlisted at limited input")
-        elif sub == "wait-frame":
-            if len(args) != 4 or args[0] != "--after-frame" or args[2] != "--timeout-ms":
-                raise PolicyError("wait-frame shape is --after-frame N --timeout-ms M")
-            self._int_arg(args[1], "after_frame", 0, 2**31 - 1)
-            self._int_arg(args[3], "timeout_ms", 0, 60000)
+        else:  # unreachable: _build_argv checks the allowlist first
+            raise PolicyError(f"subcommand not allowlisted: {sub}")
 
-    def _check_input_allowed(self, sub):
-        if self._cfg.input_level == "none" and sub in (
-                "mouse-move", "mouse-button", "wheel", "type-unicode",
-                "key-scancode"):
+    def _check_input_allowed(self):
+        if self._cfg.input_level == "none":
             raise PolicyError("input_level=none: no input path (view lease)")
 
     def _check_type_allowed(self):
-        self._check_input_allowed("type-unicode")
+        self._check_input_allowed()
         if self._cfg.input_level == "full":
             return
         if self._cfg.profile == "host" and not self._cfg.allow_type:
@@ -503,15 +481,92 @@ class RdpAdapter:
     def cancel_current(self):
         """STOP path: latch cancellation (no further non-teardown spawn,
         including between connect poll steps or type chunks) and
-        terminate the in-flight subprocess group, if any. Must not queue
-        behind the host op lock. Returns True if a child was killed.
-        The adapter is single-session; a cancelled adapter stays
-        cancelled (host builds a fresh adapter per session open)."""
+        terminate the in-flight subprocess group, if any, and shut down
+        the open RPC socket (U7) so a blocked wait/input returns at
+        once. Releases still bypass the latch (teardown=True paths).
+        Must not queue behind the host op lock. Returns True if an
+        in-flight child/socket was interrupted. The adapter is
+        single-session; a cancelled adapter stays cancelled (host
+        builds a fresh adapter per session open)."""
         self._cancelled.set()
+        interrupted = self._shutdown_rpc_socket()
         with self._proc_lock: proc = self._proc
-        if proc is None or proc.poll() is not None: return False
+        if proc is None or proc.poll() is not None: return interrupted
         self._kill_group(proc)
         return True
+
+    # -- daemon socket RPC (U7) ------------------------------------------
+    def _rpc(self):
+        if self._rpc_client is None:
+            runtime = self._ensure_runtime_dir()
+            path = str(Path(runtime)
+                       / f"ironrdp-agent-{os.getuid()}.sock")
+            if self._rpc_factory is not None:
+                self._rpc_client = self._rpc_factory(
+                    path, self._timeout, self._register_rpc_socket)
+            else:
+                self._rpc_client = AgentRpc(
+                    path, timeout_s=self._timeout,
+                    on_socket=self._register_rpc_socket)
+        # Adapter timeout is the per-request socket timeout, even if
+        # adjusted after the client was built.
+        try:
+            self._rpc_client.timeout_s = self._timeout
+        except Exception:
+            pass
+        return self._rpc_client
+
+    def _register_rpc_socket(self, sock):
+        with self._rpc_lock:
+            self._rpc_sock = sock
+
+    def _shutdown_rpc_socket(self):
+        with self._rpc_lock:
+            sock = self._rpc_sock
+        if sock is None:
+            return False
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+            return True
+        except OSError:
+            return False
+
+    def _rpc_call(self, fn, teardown=False):
+        """Non-input RPC: typed refusal and transport failure both
+        surface as AdapterError (the caller cannot use the frame)."""
+        if self._cancelled.is_set() and not teardown:
+            raise AdapterError("cancelled")
+        try:
+            return fn(self._rpc())
+        except RpcError as e:
+            raise AdapterError(
+                f"daemon refused request ({e.category}): {e.message}",
+                reason="CLI_ERROR") from None
+        except RpcTimeout:
+            raise AdapterTimeout("daemon socket timed out",
+                                 reason="CLI_ERROR") from None
+        except RpcTransportError as e:
+            raise AdapterError(str(e), reason="CLI_ERROR") from None
+
+    def _rpc_input(self, fn, teardown=False):
+        """Input RPC: a typed error reply means the message was not
+        queued (InputNotSent, lease kept); timeout/broken connection
+        after sending is outcome-unknown (AdapterError). `sent` is
+        set before sending, the safe direction for the U1 line."""
+        if self._cancelled.is_set() and not teardown:
+            raise AdapterError("cancelled")
+        self.sent = True
+        try:
+            return fn(self._rpc())
+        except RpcError as e:
+            raise InputNotSent(
+                f"daemon refused input ({e.category}): {e.message}"
+            ) from None
+        except RpcTimeout:
+            raise AdapterTimeout("daemon socket input timed out",
+                                 reason="CLI_ERROR") from None
+        except RpcTransportError as e:
+            raise AdapterError(str(e), reason="CLI_ERROR") from None
 
     @property
     def current_pid(self):
@@ -522,11 +577,6 @@ class RdpAdapter:
              kill_on_cancel=True):
         if self._cancelled.is_set() and not teardown:
             raise AdapterError("cancelled")
-        if argv[1] in INPUT_SUBCOMMANDS:
-            # Set before spawning: a spawn/timeout failure after this
-            # point may still have delivered input, so it counts as sent
-            # (the safe direction for the U1 refused/unknown line).
-            self.sent = True
         timeout = self._timeout if timeout_s is None else timeout_s
         self._tls.teardown = teardown or not kill_on_cancel
         try:
@@ -535,21 +585,19 @@ class RdpAdapter:
             # Spawn failure (binary deleted / not executable / ENOENT
             # interpreter): BINARY_UNREADABLE, so a connect failing
             # this way does not count toward the three-failure lease
-            # revoke (review). from None: argv may carry typed text.
+            # revoke (review).
             raise AdapterError(
                 f"cannot spawn binary for {argv[1]}: {e.strerror or e}",
                 reason="BINARY_UNREADABLE") from None
         except subprocess.TimeoutExpired:
-            # from None: the chained exception carries argv, which for
-            # type-unicode is the typed text.
             raise AdapterTimeout(f"{argv[1]} timed out", reason="CONNECT_TIMEOUT" if argv[1] == "connect" else "CLI_ERROR") from None
         finally:
             self._tls.teardown = False
         if proc.returncode != 0:
             detail = ""
-            # Never echo typed text or daemon-start stderr (the overlay
-            # loader's parse errors are unverified and may quote it).
-            if argv[1] not in ("type-unicode", "daemon"):
+            # Never echo daemon-start stderr (the overlay loader's
+            # parse errors are unverified and may quote it).
+            if argv[1] != "daemon":
                 detail = (proc.stderr or b"").decode("utf-8", "replace").strip()
                 detail = ": " + detail[:200] if detail else ""
             raise AdapterError(
@@ -643,8 +691,10 @@ class RdpAdapter:
         return report
 
     def status(self):
-        state = self._status_report().get("state", "")
-        return _STATE_MAP.get(state.replace(" ", "").lower(), "unknown")
+        """Session state over the daemon socket (U7). The CLI status
+        report is only the connect poll / compat reference."""
+        info = self._rpc_call(lambda rpc: rpc.status())
+        return _STATE_MAP.get(info.state, "unknown")
 
     # -- session ----------------------------------------------------------------
     def connect(self):
@@ -699,7 +749,8 @@ class RdpAdapter:
             if report.get("credentials loaded", "").lower() != "true":
                 raise AdapterError("daemon did not load overlay credentials", reason="DAEMON_START")
             self._run(self._connect_argv())
-            self._poll_connected()
+            report = self._poll_connected()
+            self._compat_check(report)
         except Exception:
             # Never leave a daemon holding overlay credentials after a
             # failed/timed-out connect; caller disconnect is then a no-op
@@ -717,7 +768,7 @@ class RdpAdapter:
                 frame = report.get("frame", "")
                 m = re.match(r"(\d+)", frame)
                 if m and int(m.group(1)) >= 1:
-                    return
+                    return report
                 # Connected but no frame yet: keep polling to deadline.
             elif state in ("failed", "nosession", "disconnected"):
                 detail = report.get("detail", "")[:200]
@@ -731,12 +782,42 @@ class RdpAdapter:
                     reason="CONNECT_TIMEOUT")
             time.sleep(0.25)
 
+    def _compat_check(self, cli_report):
+        """U7 compatibility check: the protocol has no version byte,
+        so after the CLI reports Connected the socket status must
+        decode and match it -- destination, credentials loaded, a
+        frame number at least the CLI's, and the configured desktop
+        size. Any failure is RPC_INCOMPATIBLE and connect's cleanup
+        stops the daemon; there is no fallback to CLI input/typing,
+        which would quietly put typed text back in argv."""
+        if self._cancelled.is_set():
+            raise AdapterError("cancelled")
+        try:
+            info = self._rpc().status(timeout_s=self._timeout)
+        except Exception:
+            raise AdapterError(
+                "daemon socket RPC status failed after CLI connect",
+                reason="RPC_INCOMPATIBLE") from None
+        m = re.match(r"(\d+)", cli_report.get("frame", ""))
+        cli_frame = int(m.group(1)) if m else 0
+        if info.state != "Connected" \
+                or info.destination != self._cfg.endpoint \
+                or not info.credentials_loaded \
+                or info.frame_number is None \
+                or info.frame_number < max(1, cli_frame) \
+                or info.width != self._cfg.width \
+                or info.height != self._cfg.height:
+            raise AdapterError(
+                "daemon socket RPC status does not match CLI status",
+                reason="RPC_INCOMPATIBLE")
+
     def disconnect(self):
         """End session and stop daemon. Teardown is verified only when
         the daemon is confirmed stopped/gone (it holds the overlay
         credentials); a failed stop raises and keeps the runtime dir.
         Idempotent when everything is already gone."""
         self._cancelled.set()
+        self._shutdown_rpc_socket()
         self._run_quiet(self._build_argv("disconnect"), teardown=True)
         if not self._daemon_stop_confirmed():
             raise AdapterError("daemon stop not confirmed", reason="CLI_ERROR")
@@ -746,32 +827,19 @@ class RdpAdapter:
             self._owned_runtime_dir = None
 
     def screenshot(self):
-        path = self._generated_path("shot", "png")
-        try:
-            # Pre-create 0600 so the PNG is never group/other-readable
-            # regardless of the CLI's write mode/umask.
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.close(fd)
-            self._run(self._build_argv("screenshot", path))
-            st = os.lstat(path)
-            if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-                raise AdapterError("screenshot output is not a regular file", reason="CLI_ERROR")
-            if st.st_size > MAX_SCREENSHOT_BYTES:
-                raise AdapterError("screenshot too large", reason="CLI_ERROR")
-            with open(path, "rb") as f:
-                data = f.read(MAX_SCREENSHOT_BYTES + 1)
-        except OSError as e:
-            raise AdapterError(f"screenshot output unreadable: {e}", reason="CLI_ERROR")
-        finally:
-            try: os.unlink(path)
-            except OSError: pass
+        """PNG of the daemon's held frame over the socket (U7)."""
+        width, height, data = self._rpc_call(lambda rpc: rpc.screenshot())
+        if (width, height) != (self._cfg.width, self._cfg.height):
+            raise AdapterError(
+                f"screenshot size {width}x{height} != configured "
+                f"{self._cfg.width}x{self._cfg.height}", reason="CLI_ERROR")
         if len(data) > MAX_SCREENSHOT_BYTES:
             raise AdapterError("screenshot too large", reason="CLI_ERROR")
         if not data.startswith(b"\x89PNG"):
             raise AdapterError("screenshot is not PNG", reason="CLI_ERROR")
         return data
 
-    # -- input ------------------------------------------------------------------
+    # -- input (daemon socket, U7) ---------------------------------------
     def move(self, x, y):
         self.sent = False
         self._move(x, y)
@@ -779,157 +847,170 @@ class RdpAdapter:
     def _move(self, x, y):
         # No sent reset: click/drag/scroll call this mid-op, after input
         # may already have been delivered (drag's second move).
+        self._check_input_allowed()
         _check_coord("x", x, self._cfg.width); _check_coord("y", y, self._cfg.height)
-        self._run(self._build_argv("mouse-move", "--x", str(x), "--y", str(y)))
+        self._rpc_input(lambda rpc: rpc.mouse_move(x, y))
 
     def _button(self, button, pressed):
         # Releases bypass the cancellation latch: STOP mid-click must
         # not leave the button held.
-        self._run(self._build_argv("mouse-button", "--button", button,
-                                   "--pressed", "true" if pressed else "false"),
-                  teardown=not pressed)
+        self._rpc_input(lambda rpc: rpc.mouse_button(button, pressed),
+                        teardown=not pressed)
+
+    @staticmethod
+    def _release(fn):
+        """Run a release, returning its exception instead of raising:
+        the original press/move error stays primary (a typed release
+        refusal must not mask an outcome-unknown press as not-sent)."""
+        try:
+            fn()
+            return None
+        except Exception as e:
+            return e
 
     def click(self, x, y, button="left", count=1):
         self.sent = False
+        self._check_input_allowed()
         _check_coord("x", x, self._cfg.width); _check_coord("y", y, self._cfg.height)
         if button not in ("left", "right", "middle"): raise PolicyError("bad button")
         if count not in (1, 2): raise PolicyError("bad click count")
         self._move(x, y)
         for _ in range(count):
+            error = None
             try:
                 self._button(button, True)
-            finally:
-                # Release even if the press timed out: it may have
-                # been delivered.
-                self._button(button, False)
+            except Exception as e:
+                error = e
+            # Release even if the press timed out: it may have
+            # been delivered.
+            release_error = self._release(
+                lambda: self._button(button, False))
+            if error is not None: raise error
+            if release_error is not None: raise release_error
 
     def drag(self, x1, y1, x2, y2):
         self.sent = False
+        self._check_input_allowed()
         for n, v, lim in (("x1", x1, self._cfg.width), ("y1", y1, self._cfg.height),
                           ("x2", x2, self._cfg.width), ("y2", y2, self._cfg.height)):
             _check_coord(n, v, lim)
         self._move(x1, y1)
+        error = None
         try:
             self._button("left", True)
             self._move(x2, y2)
-        finally:
-            self._button("left", False)
+        except Exception as e:
+            error = e
+        release_error = self._release(lambda: self._button("left", False))
+        if error is not None: raise error
+        if release_error is not None: raise release_error
 
     def scroll(self, x, y, dx, dy):
         self.sent = False
+        self._check_input_allowed()
         _check_coord("x", x, self._cfg.width); _check_coord("y", y, self._cfg.height)
         for n, v in (("dx", dx), ("dy", dy)):
             if not isinstance(v, int) or isinstance(v, bool) or not -100 <= v <= 100:
                 raise PolicyError(f"{n} out of range")
         self._move(x, y)
-        # One wheel call per notch: the daemon/input layer clamps or
+        # One wheel message per notch: the daemon/input layer clamps or
         # truncates larger deltas. dy>0 scrolls down (negative delta),
         # dx>0 scrolls right (positive horizontal delta).
         for _ in range(abs(dy)):
             delta = -WHEEL_NOTCH if dy > 0 else WHEEL_NOTCH
-            self._run(self._build_argv("wheel", "--delta", str(delta)))
+            self._rpc_input(lambda rpc, d=delta: rpc.wheel(d, False))
         for _ in range(abs(dx)):
             delta = WHEEL_NOTCH if dx > 0 else -WHEEL_NOTCH
-            self._run(self._build_argv("wheel", "--delta", str(delta),
-                                       "--horizontal"))
+            self._rpc_input(lambda rpc, d=delta: rpc.wheel(d, True))
 
     def type_text(self, text):
-        """Chunked type-unicode (<=96 chars/call). Text transits child
-        argv -- the real CLI has no stdin typing path; never logged here.
-        The whole text is checked before the first chunk (U1), so a
-        control character at position 100 cannot leave 96 chars typed."""
+        """Chunked UnicodeText (<=96 chars/message) over the socket:
+        text never transits argv, logs or exceptions (U7). The whole
+        text is checked before the first chunk (U1), so a control
+        character at position 100 cannot leave 96 chars typed. A
+        typed refusal on the first chunk is InputNotSent; on a later
+        chunk, TypePartial with the accepted character count."""
         self.sent = False
         self._check_type_allowed()
         check_type_text(text)
+        typed = 0
         for i in range(0, len(text), TYPE_CHUNK_CHARS):
             chunk = text[i:i + TYPE_CHUNK_CHARS]
-            self._run(self._build_argv("type-unicode", f"--text={chunk}"))
+            try:
+                self._rpc_input(
+                    lambda rpc, c=chunk: rpc.unicode_text(c))
+            except InputNotSent:
+                if typed == 0:
+                    raise
+                raise TypePartial(typed) from None
+            typed += len(chunk)
 
     def key(self, chord):
+        """One atomic KeyBatch (press in order, release reversed;
+        <=8 events for a <=4-part chord, daemon limit 10): a typed
+        refusal means nothing was pressed, so no separate releases."""
         self.sent = False
         parts = self._validate_chord(chord)
-        pressed = []
-        error = None
-        try:
-            for part in parts:
-                pressed.append(part)  # release even if press times out
-                self._run(self._build_argv(
-                    "key-scancode", "--scancode",
-                    f"0x{KEY_SCANCODES[part]:X}", "--pressed", "true"))
-        except Exception as e:
-            error = e
-        for part in reversed(pressed):
-            try:
-                self._run(self._build_argv(
-                    "key-scancode", "--scancode",
-                    f"0x{KEY_SCANCODES[part]:X}", "--pressed", "false"),
-                    teardown=True)
-            except Exception as e:
-                # A stuck key is outcome-unknown; surface it if the
-                # press itself did not already fail.
-                if error is None: error = e
-        if error is not None: raise error
+        events = [("scancode", KEY_SCANCODES[part], True)
+                  for part in parts]
+        events += [("scancode", KEY_SCANCODES[part], False)
+                   for part in reversed(parts)]
+        self._rpc_input(lambda rpc: rpc.key_batch(events))
 
     def frame_number(self):
         """Daemon frame number of the held frame, or None if it cannot
-        be read (no session, status failure, unparsable report). None
-        means "always capture" to the frame store; the capture then
-        surfaces the real session failure."""
+        be read (no session, socket failure). None means "always
+        capture" to the frame store; the capture then surfaces the
+        real session failure."""
         try:
-            report = self._status_report()
+            info = self._rpc().status(
+                timeout_s=min(self._timeout, 5.0))
         except Exception:
             return None
-        if report.get("state", "").replace(" ", "").lower() != "connected":
+        if info.state != "Connected":
             return None
-        m = re.match(r"(\d+)", report.get("frame", ""))
-        return int(m.group(1)) if m else None
+        return info.frame_number
 
     def wait_frame_after(self, after, timeout_ms):
         """Wait for a frame newer than `after`; return its number, or
         None on timeout. A session that ended while waiting raises
-        AdapterError -- the daemon's timeout and session-ended replies
-        differ only in message text, so that text is the discriminator
-        (U4)."""
+        AdapterError -- the daemon's typed timeout and session-ended
+        replies differ only in message text, so that text is the
+        discriminator (U4). Socket timeout is the wait slice plus
+        grace and RAISES AdapterTimeout: the daemon answers a wait
+        itself at timeout_ms, so silence slice+grace later is a hung
+        daemon, not a wait timeout (U4 review, kept over RPC)."""
         if not isinstance(after, int) or isinstance(after, bool) \
-                or not 0 <= after <= 2**31 - 1:
+                or not 0 <= after <= 2**63 - 1:
             raise PolicyError("bad after_frame")
         if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) \
                 or not 0 <= timeout_ms <= 60000:
             raise PolicyError("bad wait timeout")
-        # Proc timeout is the wait slice plus a grace for child
-        # startup/IPC, never the (much larger) connect timeout, and
-        # exceeding it RAISES (U4 review): the daemon answers a wait
-        # itself at timeout_ms, so a child still running slice+grace
-        # later is a hung daemon, not a wait timeout. Returning None
-        # here masked the hang as "no new frame" and the host looped
-        # slices against a dead daemon until the batch deadline.
+        if self._cancelled.is_set():
+            raise AdapterError("cancelled")
         proc_timeout = timeout_ms / 1000.0 + WAIT_FRAME_GRACE_S
         try:
-            out = self._run(self._build_argv(
-                "wait-frame", "--after-frame", str(after),
-                "--timeout-ms", str(timeout_ms)), timeout_s=proc_timeout)
-        except AdapterTimeout:
-            raise  # hung daemon (slice+grace exceeded): not a timeout reply
-        except AdapterError as e:
-            text = str(e).lower()
-            if "timed out" in text or "timeout" in text:
+            info = self._rpc().wait_frame(
+                after, timeout_ms, timeout_s=proc_timeout)
+        except RpcError as e:
+            if "timed out" in e.message.lower():
                 return None
-            raise  # session ended / no session / CLI failure
-        report = {}
-        for line in out.decode("utf-8", "replace").splitlines():
-            key, sep, value = line.partition(":")
-            if sep:
-                report[key.strip().lower()] = value.strip()
-        if report.get("state", "").replace(" ", "").lower() not in (
-                "connected", ""):
+            raise AdapterError(
+                f"session ended while waiting for frame: {e.message}",
+                reason="CLI_ERROR") from None
+        except RpcTimeout:
+            raise AdapterTimeout(
+                "daemon socket wait timed out (hung daemon)",
+                reason="CLI_ERROR") from None
+        except RpcTransportError as e:
+            raise AdapterError(str(e), reason="CLI_ERROR") from None
+        if info.state != "Connected":
             raise AdapterError(
                 f"session ended while waiting for frame "
-                f"(state={report.get('state')!r})", reason="CLI_ERROR")
-        m = re.match(r"(\d+)", report.get("frame", ""))
-        if not m:
-            raise AdapterError("bad wait-frame output", reason="CLI_ERROR")
-        number = int(m.group(1))
-        return number if number > after else None
+                f"(state={info.state!r})", reason="CLI_ERROR")
+        if info.frame_number is None:
+            raise AdapterError("bad wait-frame reply", reason="CLI_ERROR")
+        return info.frame_number if info.frame_number > after else None
 
     def wait_frame(self, timeout_ms):
         """Wait for a frame newer than the current one; return its number."""
