@@ -96,6 +96,13 @@ def main(argv=None):
     hc = sub.add_parser("host-config",
                         help="merge host_rdp block from stdin JSON into config")
     hc.add_argument("--config", default="/var/lib/deskgw/config.json")
+    dk = sub.add_parser("desktop",
+                        help="agent-owned desktop service on a unix socket")
+    dk.add_argument("--socket", required=True)
+    dk.add_argument("--display", default=":90")
+    dk.add_argument("--width", type=int, default=1600)
+    dk.add_argument("--height", type=int, default=1000)
+    dk.add_argument("--state-dir", required=True)
     p.add_argument("--config", default="/var/lib/deskgw/config.json")
     args = p.parse_args(argv)
     if args.cmd == "provision":
@@ -145,6 +152,9 @@ def main(argv=None):
                                  doc.get("owner"))
         print(json.dumps({"changed": changed}))
         return 0
+    if args.cmd == "desktop":
+        from .desktop import run_desktop
+        return run_desktop(args)
     cfg = _load_config(args.config)
     with open(cfg["grant_seed_file"], "rb") as f:
         seed = f.read()

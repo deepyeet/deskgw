@@ -756,11 +756,16 @@ class Gateway:
     host_rdp is configured; None = host routes refuse (default)."""
 
     def __init__(self, audit_path=None, signer=None, clock=time.time,
-                 host_enabled=False, host_max_minutes=60):
+                 host_enabled=False, host_max_minutes=60,
+                 lease_manager_factory=None):
         self.audit = AuditLog(audit_path, clock)
-        self.leases = LeaseManager(self.audit, clock,
-                                   host_enabled=host_enabled,
-                                   host_max_minutes=host_max_minutes)
+        # lease_manager_factory(audit, clock) is for the agent-owned
+        # desktop service only (deskgw.desktop.OwnedLeases); the Pi
+        # gateway never passes it and no config value can reach it.
+        self.leases = lease_manager_factory(self.audit, clock) \
+            if lease_manager_factory is not None else LeaseManager(
+                self.audit, clock, host_enabled=host_enabled,
+                host_max_minutes=host_max_minutes)
         self.sessions = SessionManager(self.audit, self.leases, clock,
                                        host_enabled=host_enabled)
         self.grants = GrantIssuer(signer, self.leases, self.audit, clock) if signer else None

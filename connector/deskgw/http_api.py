@@ -23,7 +23,11 @@ import hmac
 import ipaddress
 import json
 import math
+import os
 import re
+import socket
+import stat
+import struct
 import sys
 import threading
 import traceback
@@ -237,11 +241,26 @@ class LrApi:
     -> (status, content_type, bytes, extra_headers)"""
 
     def __init__(self, gateway, client_bearer_sha256, relay,
-                 rate_limiter=None, clock=time.time, host=None):
-        if not re.fullmatch(r"[0-9a-f]{64}", client_bearer_sha256 or ""):
-            raise PolicyError("client bearer sha256 must be 64 lowercase hex")
+                 rate_limiter=None, clock=time.time, host=None,
+                 transport_auth="bearer"):
+        # transport_auth="peer": unix-socket desktop service (D3).
+        # No bearer exists to check; make_unix_server verifies the
+        # peer uid and make_server (TCP) refuses a peer API, so a
+        # peer API can never be exposed on a network listener.
+        if transport_auth not in ("bearer", "peer"):
+            raise PolicyError("bad transport_auth")
+        self.transport_auth = transport_auth
+        if transport_auth == "peer":
+            if client_bearer_sha256 is not None or relay is not None:
+                raise PolicyError("peer API takes no bearer or relay")
+            self.bearer_hash = None
+        else:
+            if not re.fullmatch(r"[0-9a-f]{64}",
+                                client_bearer_sha256 or ""):
+                raise PolicyError(
+                    "client bearer sha256 must be 64 lowercase hex")
+            self.bearer_hash = bytes.fromhex(client_bearer_sha256)
         self.gw = gateway
-        self.bearer_hash = bytes.fromhex(client_bearer_sha256)
         self.relay = relay
         self.rl = rate_limiter or RateLimiter()
         self.clock = clock
@@ -253,6 +272,8 @@ class LrApi:
         self._request_rl = RateLimiter(rate=0.05, burst=2)
 
     def _auth(self, headers):
+        if self.transport_auth == "peer":
+            return True
         auth = headers.get("authorization", "")
         if not auth.startswith("Bearer ") or len(auth) > 512:
             return False
@@ -274,6 +295,10 @@ class LrApi:
             return self._json(401, {"error": "UNAUTHORIZED"})
         if len(body) > MAX_BODY:
             return self._json(413, {"error": "BODY_TOO_LARGE"})
+        if self.transport_auth == "peer" and (
+                path.startswith("/v1/lr/")
+                or path == "/v1/session/request"):
+            return self._json(404, {"error": "UNKNOWN_OP"})
         if path.startswith("/v1/host/"):
             return self._host(method, path, body, headers)
         if path == "/v1/session/status" and method == "GET":
@@ -561,11 +586,7 @@ class LrApi:
 
 
 
-def make_server(api, host, port):
-    validate_bind(host)
-    if not isinstance(port, int) or not 1 <= port <= 65535:
-        raise PolicyError("bad port")
-
+def _handler_class(api):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -615,7 +636,8 @@ def make_server(api, host, port):
                     code, ctype, data, extra = api.handle(
                         method, self.path.split("?")[0],
                         dict(self.headers), body,
-                        peer=self.client_address[0])
+                        peer=(self.client_address[0]
+                              if self.client_address else "unix"))
                 except Exception as e:
                     # A handler fault must still frame a response;
                     # connection state is unknown afterwards. Log
@@ -676,4 +698,76 @@ def make_server(api, host, port):
         def do_OPTIONS(self):
             self._do("OPTIONS")
 
-    return ThreadingHTTPServer((host, port), H)
+
+    return H
+
+
+def make_server(api, host, port):
+    if getattr(api, "transport_auth", "bearer") == "peer":
+        raise PolicyError("peer API must not listen on TCP")
+    validate_bind(host)
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise PolicyError("bad port")
+    return ThreadingHTTPServer((host, port), _handler_class(api))
+
+
+class _UnixHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_UNIX
+    daemon_threads = True
+
+    def __init__(self, path, handler, peer_uid=None):
+        self._peer_uid = os.getuid() if peer_uid is None else peer_uid
+        super().__init__(path, handler)
+
+    def server_bind(self):
+        # HTTPServer.server_bind resolves a hostname; unix has none.
+        socket.socket.bind(self.socket, self.server_address)
+        self.server_name = "unix"
+        self.server_port = 0
+
+    def get_request(self):
+        request, _ = self.socket.accept()
+        # SO_PEERCRED: only our own uid may talk to the desktop.
+        cred = request.getsockopt(socket.SOL_SOCKET,
+                                  socket.SO_PEERCRED,
+                                  struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", cred)
+        if uid != self._peer_uid:
+            request.close()
+            raise ConnectionRefusedError("wrong peer uid")
+        return request, ("unix", 0)
+
+
+def make_unix_server(api, path, peer_uid=None):
+    """Desktop service listener (D3): 0600 socket in a 0700
+    directory we own, peer-uid checked per connection. Refuses a
+    bearer API (that belongs on TCP behind tailscale serve)."""
+    if getattr(api, "transport_auth", "bearer") != "peer":
+        raise PolicyError("unix server requires a peer API")
+    path = os.path.abspath(path)
+    parent = os.path.dirname(path)
+    st = os.lstat(parent)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() \
+            or stat.S_IMODE(st.st_mode) != 0o700:
+        raise PolicyError("socket directory must be ours, mode 0700")
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if not stat.S_ISSOCK(st.st_mode):
+            raise PolicyError("socket path exists and is not a socket")
+        probe = socket.socket(socket.AF_UNIX)
+        try:
+            probe.connect(path)
+        except OSError:
+            os.unlink(path)  # dead socket: safe to replace
+        else:
+            probe.close()
+            raise PolicyError("desktop socket already serving")
+        finally:
+            probe.close()
+    old_umask = os.umask(0o177)
+    try:
+        srv = _UnixHTTPServer(path, _handler_class(api),
+                              peer_uid=peer_uid)
+    finally:
+        os.umask(old_umask)
+    return srv
