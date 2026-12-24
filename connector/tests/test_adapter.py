@@ -2,7 +2,8 @@ import hashlib, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from rdp_adapter import (ALLOWED_SUBCOMMANDS, CONNECT_PROPERTIES,
-    AdapterError, PolicyError, RdpAdapter, TargetConfig)
+    AdapterError, PolicyError, RdpAdapter, TargetConfig, check_type_text,
+    validate_chord)
 FAKE=Path(__file__).resolve().parents[1]/"fakes"/"fake_ironrdp_agent.py"
 SECRET="SENTINEL-PASSWORD-9f3"
 FORBIDDEN=("now","rail","clipboard","rdpdr","gw-forward","trust","remove-trust","untrust","cert","shell","exec","run")
@@ -168,6 +169,53 @@ class AllowlistTests(unittest.TestCase):
         # defaults unchanged: host limited, vm full
         self.assertEqual(cfg().input_level,"limited")
         self.assertEqual(cfg(profile="vm").input_level,"full")
+
+
+class SentAndValidationU1Tests(unittest.TestCase):
+    """U1: validate_chord/check_type_text are the one rule set;
+    RdpAdapter.sent is False at op start, True once an input child
+    is spawned, so a refusal before spawn is distinguishable."""
+    def _adapter(self):
+        calls=[]
+        class P:
+            returncode=0; stdout=b""; stderr=b""
+        def runner(argv,stdin,timeout):
+            calls.append(argv[1:])
+            return P()
+        a=RdpAdapter(Path("/bin/x"),cfg(profile="vm"),runner=runner)
+        return a,calls
+    def test_refused_ops_spawn_nothing_and_sent_stays_false(self):
+        a,calls=self._adapter()
+        for fn in (lambda:a.key("escape"),lambda:a.key("f5"),
+                   lambda:a.key("foo"),lambda:a.key("ctrl+alt+delete"),
+                   lambda:a.type_text("a"*100+"\x1b"),
+                   lambda:a.type_text("\ud800"),
+                   lambda:a.click(-1,0)):
+            with self.assertRaises(PolicyError): fn()
+            self.assertFalse(a.sent)
+        self.assertEqual(calls,[])  # no partial typing, no input child
+    def test_sent_true_once_input_spawned_and_reset_next_op(self):
+        a,calls=self._adapter()
+        self.assertFalse(a.sent)
+        a.key("ctrl+s"); self.assertTrue(a.sent)
+        with self.assertRaises(PolicyError): a.key("foo")
+        self.assertFalse(a.sent)  # reset at op start
+        a.type_text("hello"); self.assertTrue(a.sent)
+        a.click(1,1); self.assertTrue(a.sent)
+        a.drag(1,1,5,5); self.assertTrue(a.sent)
+    def test_validate_chord_and_check_type_text_rules(self):
+        self.assertEqual(validate_chord("ctrl+s","full"),["ctrl","s"])
+        self.assertEqual(validate_chord("enter","limited"),["enter"])
+        for chord,level in (("ctrl+s","limited"),("enter","none"),
+                            ("win+r","full"),("ctrl+ctrl","full"),
+                            ("","full"),(None,"full"),("ctrl+alt+delete","full")):
+            with self.assertRaises(PolicyError,msg=str(chord)):
+                validate_chord(chord,level)
+        self.assertEqual(check_type_text("a\n\r\tb"),"a\n\r\tb")
+        for text in ("",None,"x"*4097,"a\x00b","a\x1bb","\udfff","a\x85b"):
+            with self.assertRaises(PolicyError,msg=repr(text)):
+                check_type_text(text)
+
 
 class FakeIntegrationTests(unittest.TestCase):
     def setUp(self):

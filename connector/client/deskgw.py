@@ -320,8 +320,8 @@ def save_image(data, out=None, magic=PNG_MAGIC, prefix="deskgw-host-",
 
 
 def normalize_ops(ops):
-    """Client-side validation so a typo never reaches the gateway (where a
-    refused op can currently revoke the lease as OUTCOME_UNKNOWN)."""
+    """Client-side validation so a typo is caught before the gateway
+    (which also refuses the whole batch up front as BAD_BATCH, U1)."""
     if not isinstance(ops, list) or not (1 <= len(ops) <= 20):
         raise HelperError("BAD_OPS", detail="ops must be a JSON list of 1..20")
     out = []

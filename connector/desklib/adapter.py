@@ -112,6 +112,49 @@ class AdapterTimeout(AdapterError):
 class PolicyError(AdapterError):
     """Requested operation is outside the positive allowlist."""
 
+INPUT_SUBCOMMANDS = frozenset({
+    "mouse-move", "mouse-button", "wheel", "type-unicode", "key-scancode"})
+
+def validate_chord(chord, level):
+    """One chord rule set for RdpAdapter and validate_host_batch (U1):
+    a typo is refused here, before any input, instead of reaching the
+    adapter mid-batch. Returns the list of key names. Messages never
+    echo the chord. level is the adapter input_level."""
+    if level not in ("none", "limited", "full"):
+        raise PolicyError("bad input_level")
+    if not isinstance(chord, str) or not chord:
+        raise PolicyError("bad chord")
+    parts = chord.lower().split("+")
+    if len(parts) > 4 or any(not p for p in parts):
+        raise PolicyError("bad chord")
+    if len(set(parts)) != len(parts):
+        raise PolicyError("duplicate key in chord")
+    if set(parts) == {"ctrl", "alt", "delete"}:
+        raise PolicyError("ctrl+alt+delete refused")
+    if level == "none":
+        raise PolicyError("input_level=none: no input path (view lease)")
+    if level == "limited":
+        if len(parts) != 1 or parts[0] not in HOST_ALLOWED_KEYS:
+            raise PolicyError("key chord not allowlisted at limited input")
+    elif any(p not in ALLOWED_KEYS for p in parts):
+        raise PolicyError("key chord not allowlisted")
+    return parts
+
+def check_type_text(text):
+    """One type-text rule set for RdpAdapter and validate_host_batch
+    (U1). Refuses control characters except \\n \\r \\t (DEL/C1 count
+    as control) and lone surrogates U+D800-DFFF, for the whole text
+    before the first chunk is typed. Messages never echo the text."""
+    if not isinstance(text, str) or not 1 <= len(text) <= MAX_TYPE_CHARS:
+        raise PolicyError("bad type text")
+    for c in text:
+        o = ord(c)
+        if 0xD800 <= o <= 0xDFFF or ((o < 32 or 0x7F <= o <= 0x9F)
+                                     and c not in "\n\r\t"):
+            raise PolicyError(
+                "type text contains control or surrogate characters")
+    return text
+
 @dataclass(frozen=True)
 class TargetConfig:
     """All connection parameters. The only source of target/identity data."""
@@ -218,6 +261,11 @@ class RdpAdapter:
         self._runtime_dir = str(runtime_dir) if runtime_dir else None
         self._owned_runtime_dir = None
         self._proc = None; self._proc_lock = threading.Lock()
+        # U1: False when an input op starts, True once its first input
+        # child is spawned. Lets the gateway tell "refused before any
+        # input" (OP_REFUSED, lease kept) from "may have been delivered"
+        # (OUTCOME_UNKNOWN, lease revoked).
+        self.sent = False
         self._cancelled = threading.Event()
         self._tls = threading.local()
 
@@ -319,8 +367,7 @@ class RdpAdapter:
             text = args[0][len("--text="):]
             if not 1 <= len(text) <= TYPE_CHUNK_CHARS:
                 raise PolicyError("type chunk must be 1..96 chars")
-            if any(ord(c) < 32 and c not in "\n\r\t" for c in text):
-                raise PolicyError("control character in type payload")
+            check_type_text(text)
         elif sub == "key-scancode":
             if len(args) != 4 or args[0] != "--scancode" or args[2] != "--pressed":
                 raise PolicyError("key-scancode shape is --scancode 0xN --pressed true|false")
@@ -352,18 +399,7 @@ class RdpAdapter:
             raise PolicyError("typing on host profile requires allow_type")
 
     def _validate_chord(self, chord):
-        parts = chord.lower().split("+")
-        if not parts or len(parts) > 4 or any(not p for p in parts):
-            raise PolicyError(f"key chord not allowlisted: {chord}")
-        if len(set(parts)) != len(parts):
-            raise PolicyError("duplicate key in chord")
-        self._check_input_allowed("key-scancode")
-        if self._cfg.input_level == "limited":
-            if len(parts) != 1 or parts[0] not in HOST_ALLOWED_KEYS:
-                raise PolicyError(f"key chord not allowlisted at limited input: {chord}")
-        elif any(p not in ALLOWED_KEYS for p in parts):
-            raise PolicyError(f"key chord not allowlisted: {chord}")
-        return parts
+        return validate_chord(chord, self._cfg.input_level)
 
     def _connect_args(self):
         args = ["--no-prompt", "--no-auto-start"]
@@ -443,6 +479,11 @@ class RdpAdapter:
              kill_on_cancel=True):
         if self._cancelled.is_set() and not teardown:
             raise AdapterError("cancelled")
+        if argv[1] in INPUT_SUBCOMMANDS:
+            # Set before spawning: a spawn/timeout failure after this
+            # point may still have delivered input, so it counts as sent
+            # (the safe direction for the U1 refused/unknown line).
+            self.sent = True
         timeout = self._timeout if timeout_s is None else timeout_s
         self._tls.teardown = teardown or not kill_on_cancel
         try:
@@ -677,6 +718,12 @@ class RdpAdapter:
 
     # -- input ------------------------------------------------------------------
     def move(self, x, y):
+        self.sent = False
+        self._move(x, y)
+
+    def _move(self, x, y):
+        # No sent reset: click/drag/scroll call this mid-op, after input
+        # may already have been delivered (drag's second move).
         _check_coord("x", x, self._cfg.width); _check_coord("y", y, self._cfg.height)
         self._run(self._build_argv("mouse-move", "--x", str(x), "--y", str(y)))
 
@@ -688,10 +735,11 @@ class RdpAdapter:
                   teardown=not pressed)
 
     def click(self, x, y, button="left", count=1):
+        self.sent = False
         _check_coord("x", x, self._cfg.width); _check_coord("y", y, self._cfg.height)
         if button not in ("left", "right", "middle"): raise PolicyError("bad button")
         if count not in (1, 2): raise PolicyError("bad click count")
-        self.move(x, y)
+        self._move(x, y)
         for _ in range(count):
             try:
                 self._button(button, True)
@@ -701,22 +749,24 @@ class RdpAdapter:
                 self._button(button, False)
 
     def drag(self, x1, y1, x2, y2):
+        self.sent = False
         for n, v, lim in (("x1", x1, self._cfg.width), ("y1", y1, self._cfg.height),
                           ("x2", x2, self._cfg.width), ("y2", y2, self._cfg.height)):
             _check_coord(n, v, lim)
-        self.move(x1, y1)
+        self._move(x1, y1)
         try:
             self._button("left", True)
-            self.move(x2, y2)
+            self._move(x2, y2)
         finally:
             self._button("left", False)
 
     def scroll(self, x, y, dx, dy):
+        self.sent = False
         _check_coord("x", x, self._cfg.width); _check_coord("y", y, self._cfg.height)
         for n, v in (("dx", dx), ("dy", dy)):
             if not isinstance(v, int) or isinstance(v, bool) or not -100 <= v <= 100:
                 raise PolicyError(f"{n} out of range")
-        self.move(x, y)
+        self._move(x, y)
         # One wheel call per notch: the daemon/input layer clamps or
         # truncates larger deltas. dy>0 scrolls down (negative delta),
         # dx>0 scrolls right (positive horizontal delta).
@@ -730,16 +780,18 @@ class RdpAdapter:
 
     def type_text(self, text):
         """Chunked type-unicode (<=96 chars/call). Text transits child
-        argv -- the real CLI has no stdin typing path; never logged here."""
+        argv -- the real CLI has no stdin typing path; never logged here.
+        The whole text is checked before the first chunk (U1), so a
+        control character at position 100 cannot leave 96 chars typed."""
+        self.sent = False
         self._check_type_allowed()
-        if not isinstance(text, str) or not text or len(text) > MAX_TYPE_CHARS:
-            raise PolicyError("bad type payload")
-        if "\x00" in text: raise PolicyError("NUL in type payload")
+        check_type_text(text)
         for i in range(0, len(text), TYPE_CHUNK_CHARS):
             chunk = text[i:i + TYPE_CHUNK_CHARS]
             self._run(self._build_argv("type-unicode", f"--text={chunk}"))
 
     def key(self, chord):
+        self.sent = False
         parts = self._validate_chord(chord)
         pressed = []
         error = None

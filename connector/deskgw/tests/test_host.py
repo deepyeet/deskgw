@@ -50,6 +50,7 @@ class FakeAdapter:
         self.fail_screenshot = False
         self.fail_input = False
         self.cancelled = False
+        self.sent = False
 
     def connect(self):
         self.calls.append(("connect", self.mode))
@@ -89,6 +90,7 @@ class FakeAdapter:
         self._input(("key", chord))
 
     def _input(self, call):
+        self.sent = True
         self.calls.append(call)
         if self.fail_input:
             raise RuntimeError("input boom")
@@ -401,6 +403,201 @@ class TestBatch(unittest.TestCase):
             with self.assertRaises(HostError):
                 svc.session_open()
         self.assertFalse(gw.leases.active("host"))
+
+
+
+class TestRefusedInputU1(unittest.TestCase):
+    """U1: refused input never revokes the lease. Whole-batch validation
+    up front (BAD_BATCH + op_index, zero input), OP_REFUSED for a
+    PolicyError before any input child spawned, FRAME_UNREADABLE for an
+    undecodable frame in a wait; anything that may have been delivered
+    is still OUTCOME_UNKNOWN + revoke."""
+
+    def _control(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc, mode="control")
+        return gw, svc, adapters, clock
+
+    def test_bad_ops_bad_batch_zero_input_lease_kept(self):
+        bad_ops = [
+            {"op": "key", "chord": "escape"},
+            {"op": "key", "chord": "f5"},
+            {"op": "key", "chord": "foo"},
+            {"op": "key", "chord": "ctrl+alt+delete"},
+            {"op": "key", "chord": "delete+alt+ctrl"},
+            {"op": "type", "text": "a" * 100 + "\x1b"},
+            {"op": "type", "text": "\ud800"},
+            {"op": "type", "text": "ok\x7f"},
+        ]
+        for op in bad_ops:
+            gw, svc, adapters, _ = self._control()
+            shot = svc.screenshot()
+            before = list(adapters[0].calls)
+            with self.assertRaises(HostError, msg=str(op)) as cm:
+                svc.batch({"base_shot": shot.shot_id, "ops": [op]})
+            self.assertEqual(cm.exception.code, "BAD_BATCH", msg=str(op))
+            self.assertEqual(cm.exception.op_index, 0, msg=str(op))
+            # Zero input, not even a stale-check capture: validation is
+            # before everything.
+            self.assertEqual(adapters[0].calls, before, msg=str(op))
+            self.assertTrue(gw.leases.active("host"), msg=str(op))
+            self.assertEqual(gw.sessions.get("host")["state"], "READY")
+            # And the session still works afterwards.
+            out = svc.batch({"base_shot": shot.shot_id,
+                             "ops": [{"op": "move", "x": 1, "y": 1}]})
+            self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+
+    def test_bad_op_at_index_3_sends_nothing_for_ops_0_to_2(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        before = list(adapters[0].calls)
+        ops = [{"op": "move", "x": 1, "y": 1},
+               {"op": "click", "x": 2, "y": 2, "button": "left", "count": 1},
+               {"op": "key", "chord": "ctrl+s"},
+               {"op": "key", "chord": "foo"}]
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": shot.shot_id, "ops": ops})
+        self.assertEqual(cm.exception.code, "BAD_BATCH")
+        self.assertEqual(cm.exception.op_index, 3)
+        self.assertEqual(adapters[0].calls, before)  # ops 0-2 never ran
+        self.assertTrue(gw.leases.active("host"))
+
+    def test_undecodable_frame_in_wait_stable_keeps_lease(self):
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        adapter = adapters[0]
+        orig_screenshot = adapter.screenshot
+        calls = {"n": 0}
+        corrupt = png()[:33] + b"\x00" * 100  # header/size ok, undecodable
+
+        def screenshot():
+            calls["n"] += 1
+            # 1 = stale-check capture (valid); wait captures are corrupt.
+            if calls["n"] == 1:
+                return orig_screenshot()
+            adapter.calls.append(("screenshot",))
+            return corrupt
+        adapter.screenshot = screenshot
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "wait_stable", "quiet_ms": 400, "timeout_ms": 5000}]})
+        self.assertEqual(out["error"], "FRAME_UNREADABLE")
+        self.assertEqual(out["completed_ops"], 0)
+        self.assertTrue(gw.leases.active("host"))
+        self.assertEqual(gw.sessions.get("host")["state"], "READY")
+        adapter.screenshot = orig_screenshot
+        shot = svc.screenshot()
+        out = svc.batch({"base_shot": shot.shot_id,
+                         "ops": [{"op": "move", "x": 1, "y": 1}]})
+        self.assertEqual((out["completed_ops"], out["error"]), (1, None))
+
+    def test_policy_error_before_sent_is_op_refused_lease_kept(self):
+        from desklib import PolicyError as AdapterPolicyError
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+
+        def refused(chord):
+            raise AdapterPolicyError("key chord not allowlisted")
+        adapters[0].key = refused
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "move", "x": 1, "y": 1},
+            {"op": "key", "chord": "ctrl+s"},
+            {"op": "move", "x": 2, "y": 2}]})
+        self.assertEqual(out["error"], "OP_REFUSED")
+        self.assertEqual(out["completed_ops"], 1)  # batch stopped at op 1
+        self.assertTrue(gw.leases.active("host"))
+        self.assertEqual(gw.sessions.get("host")["state"], "READY")
+
+    def test_policy_error_after_sent_is_outcome_unknown_revoked(self):
+        from desklib import PolicyError as AdapterPolicyError
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+
+        def refused_after_send(chord):
+            adapters[0].sent = True  # an input child already spawned
+            raise AdapterPolicyError("refused mid-chord")
+        adapters[0].key = refused_after_send
+        out = svc.batch({"base_shot": shot.shot_id,
+                         "ops": [{"op": "key", "chord": "ctrl+s"}]})
+        self.assertEqual(out["error"], "OUTCOME_UNKNOWN")
+        self.assertFalse(gw.leases.active("host"))
+        self.assertEqual(gw.sessions.get("host")["state"], "LOST")
+
+    def test_adapter_without_sent_counts_as_sent(self):
+        from desklib import PolicyError as AdapterPolicyError
+        gw, svc, adapters, _ = self._control()
+        shot = svc.screenshot()
+        del adapters[0].sent
+
+        def refused(chord):
+            raise AdapterPolicyError("key chord not allowlisted")
+        adapters[0].key = refused
+        out = svc.batch({"base_shot": shot.shot_id,
+                         "ops": [{"op": "key", "chord": "ctrl+s"}]})
+        self.assertEqual(out["error"], "OUTCOME_UNKNOWN")
+        self.assertFalse(gw.leases.active("host"))
+
+    def test_every_validator_word_accepted_by_adapter(self):
+        from desklib.adapter import (ALLOWED_KEYS, HOST_ALLOWED_KEYS,
+                                     KEY_SCANCODES, validate_chord)
+        from desklib.batch import validate_host_batch
+        base = "s_host_" + "a" * 32
+        for word in sorted(ALLOWED_KEYS):
+            self.assertIn(word, KEY_SCANCODES)
+            self.assertEqual(validate_chord(word, "full"), [word])
+            validate_host_batch(
+                {"base_shot": base, "ops": [{"op": "key", "chord": word}]},
+                W, H)
+        for word in sorted(HOST_ALLOWED_KEYS):
+            self.assertEqual(validate_chord(word, "limited"), [word])
+        for chord in ("ctrl+s", "alt+tab", "shift+tab", "ctrl+shift+z"):
+            validate_host_batch(
+                {"base_shot": base, "ops": [{"op": "key", "chord": chord}]},
+                W, H)
+
+    def test_http_detail_and_op_index_only_where_gateway_written(self):
+        gw, svc, adapters, _ = self._control()
+        api = LrApi(gw, HASH, lambda op, body, grant: (200, {"ok": True}),
+                    rate_limiter=RateLimiter(rate=1000, burst=1000),
+                    host=svc)
+        code, _, body, hdr = api.handle("POST", "/v1/host/screenshot",
+                                        AUTH, b"{}")
+        sid = hdr["X-Shot-Id"]
+        # BAD_BATCH: detail + op_index, typed text never in detail.
+        doc = {"base_shot": sid, "ops": [
+            {"op": "move", "x": 1, "y": 1},
+            {"op": "type", "text": "SENTINEL-TYPED" + "a" * 100 + "\x1b"}]}
+        code, _, body, _ = api.handle("POST", "/v1/host/batch", AUTH,
+                                      json.dumps(doc).encode())
+        out = json.loads(body)
+        self.assertEqual(code, 400)
+        self.assertEqual(out["error"], "BAD_BATCH")
+        self.assertEqual(out["op_index"], 1)
+        self.assertIn("detail", out)
+        self.assertNotIn("SENTINEL-TYPED", body.decode())
+        self.assertTrue(gw.leases.active("host"))
+        # BAD_REGION: detail.
+        code, _, body, _ = api.handle(
+            "POST", "/v1/host/screenshot", AUTH,
+            json.dumps({"region": [W - 1, 0, 40, 30]}).encode())
+        out = json.loads(body)
+        self.assertEqual((code, out["error"]), (400, "BAD_REGION"))
+        self.assertIn("detail", out)
+        # STALE_VIEW: detail.
+        adapters[0].color = (255, 255, 255)
+        doc = {"base_shot": sid, "ops": [{"op": "move", "x": 1, "y": 1}]}
+        code, _, body, _ = api.handle("POST", "/v1/host/batch", AUTH,
+                                      json.dumps(doc).encode())
+        out = json.loads(body)
+        self.assertEqual((code, out["error"]), (409, "STALE_VIEW"))
+        self.assertIn("detail", out)
+        self.assertNotIn("op_index", out)
+        # Other host errors: no detail at all.
+        gw.leases.revoke_host("test")
+        code, _, body, _ = api.handle("POST", "/v1/host/batch", AUTH,
+                                      json.dumps(doc).encode())
+        out = json.loads(body)
+        self.assertEqual(out["error"], "LEASE_REQUIRED")
+        self.assertNotIn("detail", out)
 
 
 class TestHttpOwner(unittest.TestCase):

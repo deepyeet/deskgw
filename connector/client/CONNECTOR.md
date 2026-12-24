@@ -94,9 +94,9 @@ all output is one JSON object; exit nonzero on error.
 - `click X Y`, `key CHORD`, `type TEXT` — one-op batch conveniences on the
   chained base (2 requests: batch + post-shot fetch). Chords use `esc` not
   `escape` (alias accepted), e.g. `key ctrl+l`; invalid chords and control
-  characters in typed text are rejected client-side before any input — an
-  invalid op reaching the gateway can revoke the lease as OUTCOME_UNKNOWN,
-  so never bypass the helper validation.
+  characters in typed text are rejected client-side before any input; the
+  gateway validates the whole batch up front too (BAD_BATCH with detail +
+  op_index, zero input, lease kept — U1), so a typo no longer revokes.
 - `aim X Y [--size 160]` — local zoom crop of the remembered shot with a
   crosshair at X,Y; no capture, no input, base unchanged. Use to check a
   click point before clicking.

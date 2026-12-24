@@ -2,7 +2,7 @@
 Single canonical validate_batch (client imports this; no duplicate).
 Stop first failure, never replay."""
 import re, time
-from .adapter import PolicyError
+from .adapter import PolicyError, check_type_text, validate_chord
 from .imaging import diff_fraction
 OPS={"move","click","drag","scroll","type","key","wait_change","wait_stable"}
 SHOT_RE=re.compile(r"^s_[A-Za-z0-9_-]{1,64}$")
@@ -81,7 +81,6 @@ HOST_OP_FIELDS={
  "wait_stable":{"op","quiet_ms","timeout_ms"},
 }
 HOST_SHOT_RE=re.compile(r"^s_host_[0-9a-f]{32}$")
-_CHORD_RE=re.compile(r"^[a-z0-9]+(\+[a-z0-9]+){0,3}$")
 
 def _host_int(op,k,lo,hi):
     v=op.get(k)
@@ -90,7 +89,13 @@ def _host_int(op,k,lo,hi):
     return v
 
 def validate_host_batch(doc,width,height):
-    """Exact host schema. Returns doc unchanged on success."""
+    """Exact host schema. Returns doc unchanged on success. The whole
+    batch is validated up front (U1): a bad op at index i refuses the
+    batch before ops 0..i-1 send anything. Chord and type-text rules
+    are the adapter's own (validate_chord at control/full level,
+    check_type_text), so validator and adapter cannot drift. A
+    PolicyError for one op carries op_index; top-level failures do not.
+    Messages are gateway-written and never echo typed text or chords."""
     if not isinstance(doc,dict) or set(doc)!={"base_shot","ops"}:
         raise PolicyError("host batch needs exactly base_shot+ops")
     if not HOST_SHOT_RE.match(str(doc.get("base_shot",""))):
@@ -98,41 +103,36 @@ def validate_host_batch(doc,width,height):
     ops=doc.get("ops")
     if not isinstance(ops,list) or not (1<=len(ops)<=20):
         raise PolicyError("ops 1..20")
-    for op in ops:
-        if not isinstance(op,dict) or op.get("op") not in HOST_OP_FIELDS:
-            raise PolicyError("bad op")
-        kind=op["op"]
-        if set(op)!=HOST_OP_FIELDS[kind]:
-            raise PolicyError(f"{kind} fields must be exactly {sorted(HOST_OP_FIELDS[kind])}")
-        if kind in ("move","click","drag","scroll"):
-            _host_int(op,"x",0,width-1); _host_int(op,"y",0,height-1)
-        if kind=="click":
-            if op["button"] not in ("left","right","middle"):
-                raise PolicyError("bad button")
-            _host_int(op,"count",1,2)
-        elif kind=="drag":
-            _host_int(op,"x2",0,width-1); _host_int(op,"y2",0,height-1)
-        elif kind=="scroll":
-            _host_int(op,"dx",-100,100); _host_int(op,"dy",-100,100)
-        elif kind=="type":
-            if not isinstance(op["text"],str) or not (1<=len(op["text"])<=4096) \
-                    or "\x00" in op["text"]:
-                raise PolicyError("bad type text")
-        elif kind=="key":
-            chord=op["chord"]
-            if not isinstance(chord,str) or not _CHORD_RE.match(chord):
-                raise PolicyError("bad chord")
-            parts=chord.split("+")
-            if len(set(parts))!=len(parts):
-                raise PolicyError("duplicate key in chord")
-            if any(p in ("win","meta","super","cmd","command") for p in parts):
-                raise PolicyError("win/meta chord refused")
-        elif kind=="wait_change":
-            _host_int(op,"timeout_ms",1,30000)
-        elif kind=="wait_stable":
-            _host_int(op,"quiet_ms",1,30000); _host_int(op,"timeout_ms",1,30000)
-            if op["quiet_ms"]>op["timeout_ms"]:
-                raise PolicyError("quiet_ms must be <= timeout_ms")
+    for index,op in enumerate(ops):
+        try:
+            if not isinstance(op,dict) or op.get("op") not in HOST_OP_FIELDS:
+                raise PolicyError("bad op")
+            kind=op["op"]
+            if set(op)!=HOST_OP_FIELDS[kind]:
+                raise PolicyError(f"{kind} fields must be exactly {sorted(HOST_OP_FIELDS[kind])}")
+            if kind in ("move","click","drag","scroll"):
+                _host_int(op,"x",0,width-1); _host_int(op,"y",0,height-1)
+            if kind=="click":
+                if op["button"] not in ("left","right","middle"):
+                    raise PolicyError("bad button")
+                _host_int(op,"count",1,2)
+            elif kind=="drag":
+                _host_int(op,"x2",0,width-1); _host_int(op,"y2",0,height-1)
+            elif kind=="scroll":
+                _host_int(op,"dx",-100,100); _host_int(op,"dy",-100,100)
+            elif kind=="type":
+                check_type_text(op["text"])
+            elif kind=="key":
+                validate_chord(op["chord"],"full")
+            elif kind=="wait_change":
+                _host_int(op,"timeout_ms",1,30000)
+            elif kind=="wait_stable":
+                _host_int(op,"quiet_ms",1,30000); _host_int(op,"timeout_ms",1,30000)
+                if op["quiet_ms"]>op["timeout_ms"]:
+                    raise PolicyError("quiet_ms must be <= timeout_ms")
+        except PolicyError as e:
+            e.op_index=index
+            raise
     return doc
 
 def redacted_batch_summary(doc):

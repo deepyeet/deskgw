@@ -39,9 +39,10 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 class HostError(Exception):
     """HTTP-mappable host failure: (status, error_code)."""
 
-    def __init__(self, status, code, detail=""):
+    def __init__(self, status, code, detail="", op_index=None):
         super().__init__(detail or code)
         self.status, self.code, self.detail = status, code, detail
+        self.op_index = op_index
 
 
 def _tailnet_host(host):
@@ -739,7 +740,8 @@ class HostService:
         except Exception as e:
             if type(e).__name__ != "PolicyError":
                 raise
-            raise HostError(400, "BAD_BATCH", str(e)) from None
+            raise HostError(400, "BAD_BATCH", str(e),
+                            op_index=getattr(e, "op_index", None)) from None
         self._require_imaging()
         if not self._op_lock.acquire(blocking=False):
             raise HostError(409, "BUSY")
@@ -784,7 +786,9 @@ class HostService:
         return base
 
     def _batch_locked(self, doc, lease, sess):
+        from desklib.adapter import PolicyError as AdapterPolicyError
         from desklib.batch import redacted_batch_summary
+        from desklib.imaging import ImagingUnavailable
         gen, adapter = self._gen, self._adapter
         base = self._stale_check(doc, sess, gen, adapter)  # zero input if stale
         # Intent audit BEFORE any input; failure is fail-closed.
@@ -805,6 +809,14 @@ class HostService:
             if self.clock() > deadline:
                 error = "BATCH_DEADLINE"
                 break
+            # Per-op sent reset at the seam (the real adapter also
+            # resets at each public op). An adapter without `sent`
+            # counts as sent below: unknown, never refused.
+            if hasattr(adapter, "sent"):
+                try:
+                    adapter.sent = False
+                except Exception:
+                    pass
             try:
                 self._run_op(op, deadline, gen, adapter)
             except _WaitTimeout:
@@ -812,6 +824,24 @@ class HostService:
                 break
             except HostError as e:
                 error = e.code
+                break
+            except ImagingUnavailable:
+                # Before PolicyError: ImagingUnavailable subclasses it.
+                # An undecodable frame in a wait is not failed input:
+                # stop the batch, keep session and lease (U1).
+                error = "STOPPED" if self._stopped(gen) \
+                    else "FRAME_UNREADABLE"
+                break
+            except AdapterPolicyError:
+                if self._stopped(gen):
+                    error = "STOPPED"
+                elif getattr(adapter, "sent", True) is False:
+                    # Refused before any input child spawned: stop the
+                    # batch, keep session and lease (U1).
+                    error = "OP_REFUSED"
+                else:
+                    error = "OUTCOME_UNKNOWN"
+                    self._lost("input_failed", gen=gen, adapter=adapter)
                 break
             except Exception as e:
                 if self._stopped(gen):

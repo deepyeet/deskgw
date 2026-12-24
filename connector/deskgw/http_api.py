@@ -365,9 +365,19 @@ class LrApi:
                 return self._host_json(200, self.host.batch(doc))
             return self._host_json(404, {"error": "UNKNOWN_OP"})
         except HostError as e:
-            return self._host_json(e.status, {"error": e.code})
-        except PolicyError as e:
-            return self._host_json(403, {"error": "POLICY_DENIED", "detail": str(e)[:200]})
+            body = {"error": e.code}
+            # Detail only where it is gateway-written text (U1):
+            # BAD_BATCH/BAD_REGION/STALE_VIEW. Never adapter text,
+            # typed text, host names or paths. op_index names the
+            # refused op in a BAD_BATCH (null if not op-specific).
+            if e.code in ("BAD_BATCH", "BAD_REGION", "STALE_VIEW") \
+                    and e.detail:
+                body["detail"] = e.detail[:200]
+            if e.code == "BAD_BATCH":
+                body["op_index"] = e.op_index
+            return self._host_json(e.status, body)
+        except PolicyError:
+            return self._host_json(403, {"error": "POLICY_DENIED"})
 
     @staticmethod
     def _shot_response(shot):
