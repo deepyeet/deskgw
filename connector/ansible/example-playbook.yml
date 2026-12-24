@@ -1,0 +1,12 @@
+---
+# Example only; owner copies role into deepyeet/ansible (roles/deskgw)
+# and playbook into playbooks/deskgw.yml, applies via PR.
+# Guard defaults off: set in group_vars/monolith/vars.yml:
+#   deskgw_enabled: true
+#   deskgw_repo_url: "https://github.com/<owner>/<repo>.git"
+#   deskgw_repo_commit: "<full 40-char SHA>"  # cloned+built on target
+- name: Manage deskgw Lightroom gateway
+  hosts: monolith
+  roles:
+    - role: deskgw
+      tags: [deskgw]

@@ -1,0 +1,268 @@
+---
+# Disabled by default; monolith group, tags [deskgw] in playbook.
+- name: Skip when disabled
+  ansible.builtin.debug:
+    msg: "deskgw_enabled is false; set it in group_vars/monolith to activate."
+  when: not (deskgw_enabled | bool)
+
+- name: deskgw (enabled)
+  when: deskgw_enabled | bool
+  block:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - deskgw_repo_url is match('^(https://|git@|ssh://)[^\s]+$')
+          - deskgw_repo_commit is match('^[0-9a-f]{40}$')
+          - deskgw_repo_subdir is match('^[A-Za-z0-9._/-]+/deskgw$')
+          - deskgw_relay_url is match('^https?://([A-Za-z0-9.-]+\.ts\.net|100\.[0-9.]+|127\.0\.0\.1):[0-9]+$')
+        fail_msg: "Set deskgw_repo_url/repo_commit (40-char pin)/repo_subdir/relay_url."
+
+    - name: Release dir is pinned commit (immutable per source)
+      ansible.builtin.set_fact:
+        deskgw_release_dir: "{{ deskgw_install_root }}/{{ deskgw_repo_commit[:12] }}"
+        deskgw_src_dir: "{{ deskgw_install_root }}/src/{{ deskgw_repo_commit }}"
+        deskgw_archive_path: "{{ deskgw_install_root }}/archives/deskgw-{{ deskgw_repo_commit[:12] }}.tgz"
+
+    - name: Check free disk on /
+      ansible.builtin.command: df -Pk /
+      register: deskgw_df
+      changed_when: false
+      check_mode: false
+
+    - name: Require minimum free disk
+      ansible.builtin.assert:
+        that: (deskgw_df.stdout_lines[1].split()[3] | int) >= deskgw_min_free_gb * 1024 * 1024
+
+    - name: Create deskgw group
+      ansible.builtin.group: {name: "{{ deskgw_group }}", system: true}
+    - name: Create deskgw user (no shell, no sudo)
+      ansible.builtin.user:
+        name: "{{ deskgw_user }}"
+        group: "{{ deskgw_group }}"
+        home: "{{ deskgw_home }}"
+        create_home: true
+        shell: /usr/sbin/nologin
+        system: true
+    - name: State and runtime directories 0700
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ deskgw_user }}"
+        group: "{{ deskgw_group }}"
+        mode: "0700"
+      loop: ["{{ deskgw_home }}", "{{ deskgw_run_dir }}"]
+    - name: Install root and release/bin directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ deskgw_install_root }}"
+        - "{{ deskgw_release_dir }}"
+        - "{{ deskgw_release_dir }}/bin"
+
+    - name: Source and archive staging dirs root-only (no local-user swap)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      loop:
+        - "{{ deskgw_install_root }}/src"
+        - "{{ deskgw_install_root }}/archives"
+
+    - name: Ensure git and python3 (empty-Pi recreation)
+      ansible.builtin.apt:
+        name: [git, python3]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: not ansible_check_mode
+
+    # Clone pinned source on target; no prebuilt artifact anywhere.
+    # Full clone (not shallow) so an arbitrary pinned commit resolves.
+    - name: Clone deskgw source at pinned commit
+      ansible.builtin.git:
+        repo: "{{ deskgw_repo_url }}"
+        dest: "{{ deskgw_src_dir }}"
+        version: "{{ deskgw_repo_commit }}"
+        key_file: "{{ deskgw_repo_key_file | default(omit, true) }}"
+        accept_hostkey: "{{ deskgw_repo_url is not match('^https://') }}"
+        update: false
+        force: false
+      when: not ansible_check_mode
+
+    - name: Verify checkout is exactly the pinned, clean commit
+      ansible.builtin.command:
+        argv: [git, -C, "{{ deskgw_src_dir }}", status, --porcelain]
+      register: deskgw_git_status
+      changed_when: false
+      when: not ansible_check_mode
+    - name: Verify HEAD
+      ansible.builtin.command:
+        argv: [git, -C, "{{ deskgw_src_dir }}", rev-parse, HEAD]
+      register: deskgw_git_head
+      changed_when: false
+      when: not ansible_check_mode
+    - name: Assert pinned clean checkout
+      ansible.builtin.assert:
+        that:
+          - deskgw_git_head.stdout == deskgw_repo_commit
+          - deskgw_git_status.stdout | length == 0
+        fail_msg: "Checkout is not the pinned clean commit; refusing to build."
+      when: not ansible_check_mode
+
+    # Build archive on target from verified source (package .py only,
+    # reproducible tar). creates= makes re-runs idempotent per commit.
+    - name: Build release archive from source
+      ansible.builtin.command:
+        argv:
+          - tar
+          - --sort=name
+          - --owner=0
+          - --group=0
+          - --numeric-owner
+          - --mtime=2026-01-01
+          - --exclude=deskgw/tests
+          - --exclude=deskgw/__pycache__
+          - -I
+          - gzip -n
+          - -cf
+          - "{{ deskgw_archive_path }}"
+          - -C
+          - "{{ deskgw_src_dir }}/{{ deskgw_repo_subdir | dirname }}"
+          - deskgw
+        creates: "{{ deskgw_archive_path }}"
+      when: not ansible_check_mode
+
+    - name: Extract release
+      ansible.builtin.unarchive:
+        src: "{{ deskgw_archive_path }}"
+        dest: "{{ deskgw_release_dir }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "u=rwX,go=rX"
+        creates: "{{ deskgw_release_dir }}/deskgw/__main__.py"
+      when: not ansible_check_mode
+      notify: Restart deskgw
+
+    - name: Bin wrappers
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ deskgw_release_dir }}/bin/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - {src: deskgw-wrapper.j2, dest: deskgw}
+        - {src: deskgwctl-wrapper.j2, dest: deskgwctl}
+      notify: Restart deskgw
+
+    - name: Current symlink to commit release
+      ansible.builtin.file:
+        src: "{{ deskgw_release_dir }}"
+        dest: "{{ deskgw_install_root }}/current"
+        state: link
+        force: true
+      when: not ansible_check_mode
+      notify: Restart deskgw
+
+    - name: Systemd unit (hardened)
+      ansible.builtin.template:
+        src: deskgw.service.j2
+        dest: /etc/systemd/system/deskgw.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: [Reload systemd, Restart deskgw]
+
+    - name: Check existing provisioning
+      ansible.builtin.stat:
+        path: "{{ deskgw_home }}/config.json"
+      register: deskgw_config
+
+    # H1: vault bearer via stdin, no_log. No vault bearer => manual
+    # provision by owner; role does not generate/print a bearer.
+    - name: Provision deskgw from vault bearer (once, stdin, no_log)
+      ansible.builtin.command:
+        argv:
+          - "{{ deskgw_install_root }}/current/bin/deskgw"
+          - provision
+          - --state-dir
+          - "{{ deskgw_home }}"
+          - --relay-url
+          - "{{ deskgw_relay_url }}"
+          - --client-bearer-stdin
+        stdin: "{{ vault_deskgw_client_bearer | default('') }}"
+        creates: "{{ deskgw_home }}/config.json"
+      become: true
+      become_user: "{{ deskgw_user }}"
+      when:
+        - deskgw_provision | bool
+        - (vault_deskgw_client_bearer | default('') | length) >= 32
+        - not deskgw_config.stat.exists
+        - not ansible_check_mode
+      register: deskgw_provision_out
+      changed_when: true
+      no_log: true
+
+    - name: Pairing code retrieval (vault provision, output hidden)
+      ansible.builtin.debug:
+        msg: >-
+          Provisioned from vault; pairing code was not printed (no_log).
+          Retrieve it once service is up:
+          sudo -u {{ deskgw_user }} {{ deskgw_install_root }}/current/bin/deskgwctl pair
+      when: deskgw_provision_out is defined and deskgw_provision_out.changed | default(false)
+
+    - name: Provisioning disabled, no config (service not started)
+      ansible.builtin.debug:
+        msg: "deskgw_provision is false and no config exists; service not started."
+      when:
+        - not deskgw_config.stat.exists
+        - not (deskgw_provision | bool)
+
+    - name: Manual provision required (no vault bearer)
+      ansible.builtin.debug:
+        msg: >-
+          No vault_deskgw_client_bearer and no config: run once as deskgw:
+          {{ deskgw_install_root }}/current/bin/deskgw provision
+          --state-dir {{ deskgw_home }} --relay-url {{ deskgw_relay_url }}
+          then put printed bearer in vault and re-run. Service not started.
+      when:
+        - not deskgw_config.stat.exists
+        - (vault_deskgw_client_bearer | default('') | length) < 32
+
+    - name: Re-check provisioning
+      ansible.builtin.stat:
+        path: "{{ deskgw_home }}/config.json"
+      register: deskgw_config_after
+
+    - name: Enable and start deskgw (only when provisioned)
+      ansible.builtin.systemd_service:
+        name: deskgw
+        enabled: "{{ deskgw_service_enabled }}"
+        state: "{{ deskgw_service_state }}"
+        daemon_reload: true
+      when:
+        - not ansible_check_mode
+        - deskgw_config_after.stat.exists or (deskgw_provision_out is defined and deskgw_provision_out.changed | default(false))
+
+    - name: Flush handlers (restart into new release before health check)
+      ansible.builtin.meta: flush_handlers
+
+    - name: Health check
+      ansible.builtin.uri:
+        url: "{{ deskgw_health_url }}"
+        status_code: [401]  # unauthenticated = server up; no /health endpoint
+        timeout: 5
+      register: deskgw_health
+      retries: 6
+      delay: 2
+      until: deskgw_health is success
+      when:
+        - not ansible_check_mode
+        - deskgw_config_after.stat.exists or (deskgw_provision_out is defined and deskgw_provision_out.changed | default(false))

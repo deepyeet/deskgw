@@ -1,0 +1,28 @@
+---
+# deskgw role defaults. No secrets here; see README for vault variables.
+# Disabled by default (monolith convention): owner sets deskgw_enabled
+# in group_vars/monolith/vars.yml to activate.
+deskgw_enabled: false
+deskgw_user: deskgw
+deskgw_group: deskgw
+deskgw_home: /var/lib/deskgw
+deskgw_run_dir: /run/deskgw
+deskgw_install_root: /opt/deskgw
+# Source is cloned and built during the run; no prebuilt artifact.
+# Both required when enabled. Commit is the pin (full 40-char SHA);
+# upgrading = bump commit, re-run. Subdir is the deskgw package dir
+# inside the repo (basename must be "deskgw").
+deskgw_repo_url: ""        # e.g. https://github.com/<owner>/<repo>.git
+deskgw_repo_commit: ""     # full 40-char commit SHA
+deskgw_repo_subdir: "connector/deskgw"
+deskgw_repo_key_file: ""   # optional SSH key on target for private repo
+# Relay (lrcrelay) is NOT built by this Pi role: same source repo,
+# subdir connector/lrcrelay, built on/for the Windows host. See README.
+deskgw_relay_url: "http://juju-pc.tail1d4696.ts.net:58790"
+deskgw_min_free_gb: 2
+deskgw_service_enabled: true
+deskgw_service_state: started
+deskgw_health_url: "http://127.0.0.1:58791/v1/session/status"  # expect 401 unauth
+# vault_deskgw_client_bearer: ""  # vault; if set provision via stdin no_log
+# If empty, provisioning is MANUAL and service is not started by role.
+deskgw_provision: true

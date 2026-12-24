@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ "$#" -gt 0 ]; then
+  exec env PYTHONPATH={{ deskgw_install_root }}/current python3 -P -m deskgw "$@"
+fi
+exec env PYTHONPATH={{ deskgw_install_root }}/current python3 -P -m deskgw --config {{ deskgw_home }}/config.json

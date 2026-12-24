@@ -1,0 +1,42 @@
+#cloud-config
+# A2 muse dev VM. Placeholders substituted by create-vm.ps1 into seed; never commit filled copy.
+hostname: muse-vm
+users:
+  - name: muse
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: false  # random VM-only RDP password set in runcmd; ssh_pwauth stays false
+    ssh_authorized_keys:
+      - __SSH_PUBKEY__
+ssh_pwauth: false
+disable_root: true
+package_update: true
+packages: [openssh-server, curl, git, build-essential, xrdp, xfce4, xfce4-terminal, dbus-x11, ufw, qemu-kvm, openssl]
+runcmd:
+  - curl -fsSL https://tailscale.com/install.sh | sh
+  - tailscale up --authkey=__TAILNET_KEY__ --hostname=muse-vm --ssh=false
+  - sed -i 's/^port=.*/port=tcp:\/\/127.0.0.1:3389/' /etc/xrdp/xrdp.ini
+  - sed -i 's/^security_layer=.*/security_layer=tls/' /etc/xrdp/xrdp.ini
+  - sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
+  - install -d -o muse -g muse -m 0700 /home/muse/.config/desklib
+  - |
+    umask 077
+    if [ ! -s /home/muse/.config/desklib/rdp-password ]; then
+      pw="$(openssl rand -base64 24)"
+      printf 'muse:%s\n' "$pw" | chpasswd
+      printf '%s' "$pw" > /home/muse/.config/desklib/rdp-password
+      chown muse:muse /home/muse/.config/desklib/rdp-password
+      chmod 0600 /home/muse/.config/desklib/rdp-password
+      unset pw
+    fi
+  - echo xfce4-session > /home/muse/.xsession
+  - chown muse:muse /home/muse/.xsession
+  - adduser xrdp ssl-cert
+  - systemctl enable --now xrdp ssh
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow from 100.64.0.0/10 to any port 22 proto tcp
+  - ufw --force enable
+  - usermod -aG kvm muse
+final_message: muse-vm ready; xrdp localhost only, ssh tailnet only, RDP password at ~/.config/desklib/rdp-password (0600, retrieve via ssh)

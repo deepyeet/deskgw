@@ -1,0 +1,23 @@
+[Unit]
+Description=deskgw Lightroom gateway
+After=network-online.target tailscaled.service
+[Service]
+User={{ deskgw_user }}
+Group={{ deskgw_group }}
+ExecStart={{ deskgw_install_root }}/current/bin/deskgw
+RuntimeDirectory=deskgw
+RuntimeDirectoryMode=0700
+StateDirectory=deskgw
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+LimitCORE=0
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

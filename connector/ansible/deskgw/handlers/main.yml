@@ -1,0 +1,17 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Restart deskgw
+  ansible.builtin.systemd_service:
+    name: deskgw
+    state: restarted
+  when:
+    - deskgw_enabled | bool
+    - deskgw_service_enabled | bool
+    - deskgw_service_state == "started"
+    - not ansible_check_mode
+    - deskgw_config_after is defined
+    - deskgw_config_after.stat.exists
