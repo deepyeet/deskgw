@@ -2,9 +2,13 @@ import json,os,sys,tempfile,time,unittest
 from http.server import BaseHTTPRequestHandler,HTTPServer
 from pathlib import Path
 from threading import Thread
-sys.path.insert(0,str(Path(__file__).parents[1]))
 os.environ["DESKGW_SHOT_DIR"]=tempfile.mkdtemp(prefix="deskgw-test-",dir="/tmp")
-import client
+# Load client.py by path: `import client` would resolve to the client/
+# package when discovered from connector/ (suite must not silently shrink).
+import importlib.util
+_spec=importlib.util.spec_from_file_location(
+    "deskgw_client",Path(__file__).parents[1]/"client.py")
+client=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(client)
 
 PNG=b"\x89PNG\r\n\x1a\nfake"
 class H(BaseHTTPRequestHandler):

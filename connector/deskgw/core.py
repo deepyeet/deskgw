@@ -141,8 +141,15 @@ class LeaseManager:
     on_lease_end(scope, why, lease_dict) callbacks fire outside the lease
     lock whenever a lease ends for any reason (expire/idle/revoke/kill), so
     the host service can tear the session down. Callbacks must not raise;
-    exceptions are swallowed after audit (teardown is best-effort here, the
-    host service also re-checks the lease on every operation).
+    exceptions are swallowed (the host service also re-checks the lease on
+    every operation).
+
+    Audit-failure policy (review M3): granting requires audit -- arm and
+    clear_kill audit *before* mutating, so an audit failure (disk full)
+    grants nothing. Ending never requires audit -- expire/idle/revoke/kill
+    mutate, attempt audit, and fire teardown callbacks regardless, so a
+    broken audit log can never keep a lease or a live RDP session alive.
+    New grants/input still fail closed on the same broken log.
     """
 
     def __init__(self, audit, clock=time.time, host_enabled=False,
@@ -195,23 +202,35 @@ class LeaseManager:
         if scope == "host" and mode == "control" and not reason.strip():
             raise PolicyError("control lease requires a reason")
         ended = []
-        with self._lock:
-            if self.killed:
-                raise PolicyError("kill switch active")
-            ended = self._sweep_locked()
-            if scope in self._leases:
-                raise PolicyError("lease already active; no renewal or mode upgrade")
-            now = self.clock()
-            lease = {"armed_at": now, "expires": now + minutes * 60,
-                     "last_used": now, "reason": reason,
-                     "mode": mode, "lease_id": secrets.token_hex(8)}
-            self._leases[scope] = lease
-            self.audit.append("lease_arm", {
-                "scope": scope, "mode": mode, "minutes": minutes,
-                "reason": reason, "lease_id": lease["lease_id"]})
-            result = dict(lease)
-        self._fire_end(ended)
+        try:
+            with self._lock:
+                if self.killed:
+                    raise PolicyError("kill switch active")
+                ended = self._sweep_locked()
+                if scope in self._leases:
+                    raise PolicyError("lease already active; no renewal or mode upgrade")
+                now = self.clock()
+                lease = {"armed_at": now, "expires": now + minutes * 60,
+                         "last_used": now, "reason": reason,
+                         "mode": mode, "lease_id": secrets.token_hex(8)}
+                # Audit before insert: audit failure grants no lease (M3).
+                self.audit.append("lease_arm", {
+                    "scope": scope, "mode": mode, "minutes": minutes,
+                    "reason": reason, "lease_id": lease["lease_id"]})
+                self._leases[scope] = lease
+                result = dict(lease)
+        finally:
+            # Swept leases tear down even if this arm was refused/unaudited.
+            self._fire_end(ended)
         return result
+
+    def _audit_end(self, event, data):
+        """Best-effort audit for lease/session *ending* (see class policy):
+        failure is swallowed so teardown always proceeds."""
+        try:
+            self.audit.append(event, data)
+        except Exception:
+            pass
 
     def _sweep_locked(self):
         now = self.clock()
@@ -220,16 +239,16 @@ class LeaseManager:
             l = self._leases[scope]
             if now >= l["expires"]:
                 del self._leases[scope]
-                self.audit.append("lease_expire", {
+                ended.append((scope, "expire", l))
+                self._audit_end("lease_expire", {
                     "scope": scope, "mode": l.get("mode"),
                     "lease_id": l.get("lease_id")})
-                ended.append((scope, "expire", l))
             elif scope not in IDLE_EXEMPT and now - l["last_used"] >= IDLE_SECONDS:
                 del self._leases[scope]
-                self.audit.append("lease_idle_revoke", {
+                ended.append((scope, "idle", l))
+                self._audit_end("lease_idle_revoke", {
                     "scope": scope, "mode": l.get("mode"),
                     "lease_id": l.get("lease_id")})
-                ended.append((scope, "idle", l))
         return ended
 
     def sweep(self):
@@ -291,10 +310,10 @@ class LeaseManager:
                 ended = self._sweep_locked()
                 lease = self._leases.get(scope)
                 if lease is None or self.killed:
-                    self.audit.append("lease_denied", {"scope": scope, "mode": mode})
+                    self._audit_end("lease_denied", {"scope": scope, "mode": mode})
                     raise PolicyError(f"no active {scope} lease")
                 if mode == "control" and lease.get("mode") != "control":
-                    self.audit.append("lease_denied", {"scope": scope, "mode": mode})
+                    self._audit_end("lease_denied", {"scope": scope, "mode": mode})
                     raise PolicyError("host lease is view-only; control required")
                 if mode not in (None, "view", "control"):
                     raise PolicyError(f"bad mode {mode!r}")
@@ -319,7 +338,7 @@ class LeaseManager:
                     if scope in self._leases:
                         self._leases[scope]["last_used"] = self.clock()
                         return scope
-                self.audit.append("lease_denied", {"scopes": list(scopes)})
+                self._audit_end("lease_denied", {"scopes": list(scopes)})
                 raise PolicyError(f"no active lease for any of {list(scopes)}")
         finally:
             self._fire_end(ended)
@@ -329,10 +348,10 @@ class LeaseManager:
         with self._lock:
             lease = self._leases.pop(scope, None)
             if lease is not None:
-                self.audit.append("lease_revoke", {
+                ended.append((scope, why, lease))
+                self._audit_end("lease_revoke", {
                     "scope": scope, "mode": lease.get("mode"),
                     "lease_id": lease.get("lease_id"), "why": str(why)[:64]})
-                ended.append((scope, why, lease))
         self._fire_end(ended)
         return bool(ended)
 
@@ -345,13 +364,14 @@ class LeaseManager:
             ended = [(s, "kill", l) for s, l in self._leases.items()]
             scopes = list(self._leases)
             self._leases.clear()
-            self.audit.append("kill", {"revoked": scopes})
+            self._audit_end("kill", {"revoked": scopes})
         self._fire_end(ended)
 
     def clear_kill(self):
         with self._lock:
-            self.killed = False
+            # Granting-like: audit first; failure leaves the kill active.
             self.audit.append("kill_clear", {})
+            self.killed = False
 
     def status(self):
         with self._lock:
@@ -393,12 +413,13 @@ class SessionManager:
             s = self._get(target)
             if s["state"] not in ("CLOSED", "LOST"):
                 raise PolicyError(f"session {target} is {s['state']}")
-            s["state"] = "CONNECTING"
-            s["epoch"] += 1
+            # Audit before mutate (M3): failure opens nothing.
             self.audit.append("session_open", {"target": target,
-                                               "epoch": s["epoch"],
+                                               "epoch": s["epoch"] + 1,
                                                "mode": mode,
                                                "lease_id": lease_id})
+            s["state"] = "CONNECTING"
+            s["epoch"] += 1
             return dict(s)
 
     def ready(self, target):
@@ -406,18 +427,25 @@ class SessionManager:
             s = self._get(target)
             if s["state"] != "CONNECTING":
                 raise PolicyError("ready only from CONNECTING")
-            s["state"] = "READY"
             self.audit.append("session_ready", {"target": target,
                                                 "epoch": s["epoch"]})
+            s["state"] = "READY"
             return dict(s)
+
+    def _audit_end(self, event, data):
+        try:
+            self.audit.append(event, data)
+        except Exception:
+            pass  # ending proceeds regardless (M3)
 
     def close(self, target, why="close"):
         with self._lock:
             s = self._get(target)
             s["state"] = "CLOSED"
-            self.audit.append("session_close", {"target": target,
-                                                "epoch": s["epoch"],
-                                                "why": str(why)[:64]})
+            epoch = s["epoch"]
+            self._audit_end("session_close", {"target": target,
+                                              "epoch": epoch,
+                                              "why": str(why)[:64]})
             return dict(s)
 
     def lost(self, target, why="lost"):
@@ -426,8 +454,8 @@ class SessionManager:
             s = self._get(target)
             s["state"] = "LOST"
             epoch = s["epoch"]
-            self.audit.append("session_lost", {"target": target, "epoch": epoch,
-                                               "why": str(why)[:64]})
+            self._audit_end("session_lost", {"target": target, "epoch": epoch,
+                                             "why": str(why)[:64]})
         if target == "host":
             self.leases.revoke_host("session_lost")
         return {"state": "LOST", "epoch": epoch}
@@ -522,8 +550,11 @@ class Gateway:
             return self.host.stop(source=source)
         revoked = self.leases.revoke_host(f"stop:{source}")
         if lease is not None:
-            self.audit.append("stop", {"scope": "host", "source": source,
-                                       "lease_id": lease.get("lease_id")})
+            try:
+                self.audit.append("stop", {"scope": "host", "source": source,
+                                           "lease_id": lease.get("lease_id")})
+            except Exception:
+                pass  # STOP already effected; audit loss must not undo it
         self.sessions.close("host", "stop")
         return revoked
 

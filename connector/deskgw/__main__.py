@@ -83,7 +83,13 @@ def main(argv=None):
         except Exception:
             pass
         if cfg.get("owner_token_sha256"):
-            owner = OwnerAuth(cfg["owner_token_sha256"])
+            try:
+                owner = OwnerAuth(cfg["owner_token_sha256"])
+            except PolicyError as e:
+                # Malformed owner hash: owner page stays disabled, lr up.
+                gw.audit.append("host_config_refused",
+                                {"reason": str(e)[:200]})
+                owner = None
     import hashlib
     from .provision import pairing_encode
     gw.pairing_code = pairing_encode(

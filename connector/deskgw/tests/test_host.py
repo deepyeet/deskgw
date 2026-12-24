@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -506,6 +507,229 @@ class TestCtlHost(unittest.TestCase):
                 self.assertFalse(gw.leases.active("host"))
             finally:
                 srv.stop()
+
+
+class TestReviewRegressions(unittest.TestCase):
+    """Review B1/B2/M1-M3 (2026-12-24): STOP races, factory failure,
+    malformed config types, audit-failure lease semantics."""
+
+    def _blocking_adapter(self, svc, adapters, hook):
+        orig_factory = svc._factory
+
+        def factory(mode):
+            a = orig_factory(mode)
+            hook(a)
+            return a
+        svc._factory = factory
+        return orig_factory
+
+    def test_b1_stop_during_connect_no_orphan(self):
+        gw, svc, adapters, _ = make()
+        entered, release = threading.Event(), threading.Event()
+
+        def hook(a):
+            orig_connect = a.connect
+
+            def connect():
+                entered.set()
+                release.wait(5)
+                orig_connect()
+            a.connect = connect
+        self._blocking_adapter(svc, adapters, hook)
+        gw.leases.arm("host", 30, mode="view")
+        outcome = {}
+
+        def opener():
+            try:
+                outcome["result"] = svc.session_open()
+            except HostError as e:
+                outcome["error"] = e.code
+        t = threading.Thread(target=opener)
+        t.start()
+        self.assertTrue(entered.wait(5))
+        self.assertTrue(gw.stop_host(source="ctl"))
+        release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(outcome.get("error"), "STOPPED")
+        self.assertFalse(adapters[0].connected)  # disconnected post-connect
+        self.assertIn(("disconnect",), adapters[0].calls)
+        self.assertIsNone(svc._adapter)
+        self.assertEqual(gw.sessions.get("host")["state"], "CLOSED")
+        self.assertFalse(gw.leases.active("host"))
+        # Re-arm + reopen works; old adapter stays disconnected.
+        arm_open(gw, svc)
+        self.assertTrue(adapters[1].connected)
+        self.assertFalse(adapters[0].connected)
+
+    def test_b2_stop_during_screenshot_drops_frame(self):
+        gw, svc, adapters, _ = make()
+        entered, release = threading.Event(), threading.Event()
+
+        def hook(a):
+            orig_shot = a.screenshot
+
+            def screenshot():
+                entered.set()
+                release.wait(5)
+                return png()  # frame completes after STOP
+            a.screenshot = screenshot
+        self._blocking_adapter(svc, adapters, hook)
+        arm_open(gw, svc)
+        outcome = {}
+
+        def shooter():
+            try:
+                outcome["shot"] = svc.screenshot()
+            except HostError as e:
+                outcome["error"] = e.code
+        t = threading.Thread(target=shooter)
+        t.start()
+        self.assertTrue(entered.wait(5))
+        self.assertTrue(gw.stop_host(source="ctl"))
+        # Re-arm before the capture completes: frame must not become
+        # fetchable under the new lease either.
+        gw.leases.arm("host", 30, mode="view")
+        release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(outcome.get("error"), "STOPPED")
+        self.assertNotIn("shot", outcome)
+        self.assertEqual(len(svc.cache), 0)
+        svc.session_open()
+        self.assertEqual(len(svc.cache), 0)
+
+    def test_b2_stop_during_live_frame_drops_frame(self):
+        gw, svc, adapters, _ = make()
+        entered, release = threading.Event(), threading.Event()
+
+        def hook(a):
+            orig_shot = a.screenshot
+
+            def screenshot():
+                entered.set()
+                release.wait(5)
+                return png()  # frame completes after STOP
+            a.screenshot = screenshot
+        self._blocking_adapter(svc, adapters, hook)
+        arm_open(gw, svc)
+        outcome = {}
+
+        def viewer():
+            try:
+                outcome["jpeg"] = svc.live_frame()
+            except HostError as e:
+                outcome["error"] = e.code
+        t = threading.Thread(target=viewer)
+        t.start()
+        self.assertTrue(entered.wait(5))
+        self.assertTrue(gw.stop_host(source="ctl"))
+        release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(outcome.get("error"), "NO_ACTIVE_SESSION")
+        self.assertNotIn("jpeg", outcome)
+        self.assertIsNone(svc._view)
+
+    def test_m1_factory_failure_does_not_wedge_connecting(self):
+        gw, svc, adapters, _ = make()
+        gw.leases.arm("host", 30, mode="view")
+        good_factory = svc._factory
+
+        def bad_factory(mode):
+            raise RuntimeError("binary sha256 pin mismatch")
+        svc._factory = bad_factory
+        with self.assertRaises(HostError) as cm:
+            svc.session_open()
+        self.assertEqual(cm.exception.code, "CONNECT_FAILED")
+        self.assertEqual(gw.sessions.get("host")["state"], "CLOSED")
+        self.assertTrue(gw.leases.active("host"))  # one failure, not revoked
+        svc._factory = good_factory
+        self.assertEqual(svc.session_open()["state"], "READY")
+
+    def test_m2_malformed_host_rdp_types_fail_closed(self):
+        base = {"enabled": True, "host": "juju-pc.tail123.ts.net",
+                "username": "owner", "cert_sha256": "a" * 64,
+                "binary": "/opt/deskgw/ironrdp-agent",
+                "binary_sha256": "b" * 64,
+                "password_file": "/var/lib/deskgw/host-rdp-password"}
+        HostConfig.from_dict(base)
+        bad_values = [
+            {"enabled": "yes"}, {"enabled": 1}, {"enabled": None},
+            {"host": 123}, {"host": None}, {"port": "3389"},
+            {"port": True}, {"username": 123}, {"domain": 123},
+            {"cert_sha256": 123}, {"binary": 123}, {"binary_sha256": None},
+            {"password_file": 123}, {"width": "1600"}, {"height": 1000.5},
+            {"lease_max_minutes": True}, {"lease_max_minutes": "60"},
+            {"shot_ttl_seconds": True}, {"runtime_dir": 123},
+            {"credential_version": "1"}, {"credential_version": -1},
+        ]
+        for bad in bad_values:
+            with self.assertRaises(PolicyError, msg=str(bad)):
+                HostConfig.from_dict({**base, **bad})
+        # Malformed types refused even when disabled; non-object refused.
+        for doc in [{"enabled": False, "lease_max_minutes": True},
+                    {"enabled": False, "password_file": 123},
+                    {"enabled": "no"}, [], "host", 123, True]:
+            with self.assertRaises(PolicyError, msg=repr(doc)):
+                HostConfig.from_dict(doc)
+        with self.assertRaises(PolicyError):  # owner hash wrong type
+            OwnerAuth(123)
+
+    def _fail_audit(self, gw, events):
+        orig = gw.audit.append
+
+        def append(event, data=None):
+            if event in events:
+                raise OSError("audit disk full")
+            return orig(event, data)
+        gw.audit.append = append
+        return orig
+
+    def test_m3_arm_audit_failure_grants_no_lease(self):
+        gw, svc, _, _ = make()
+        self._fail_audit(gw, {"lease_arm"})
+        with self.assertRaises(OSError):
+            gw.leases.arm("host", 30, "edit", mode="control")
+        self.assertIsNone(gw.leases.get("host"))
+        self.assertFalse(gw.leases.active("host"))
+
+    def test_m3_expiry_audit_failure_still_tears_down(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc)
+        svc.screenshot()
+        self.assertEqual(len(svc.cache), 1)
+        self._fail_audit(gw, {"lease_idle_revoke", "lease_expire",
+                              "session_close"})
+        clock.t += 601  # idle expiry
+        gw.leases.sweep()  # timer path: must disconnect despite audit
+        self.assertFalse(gw.leases.active("host"))
+        self.assertIn(("disconnect",), adapters[0].calls)
+        self.assertFalse(adapters[0].connected)
+        self.assertIsNone(svc._adapter)
+        self.assertEqual(gw.sessions.get("host")["state"], "CLOSED")
+        self.assertEqual(len(svc.cache), 0)
+
+    def test_m3_revoke_and_kill_audit_failure_still_tear_down(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc)
+        self._fail_audit(gw, {"lease_revoke", "session_close", "stop"})
+        self.assertTrue(gw.stop_host(source="ctl"))
+        self.assertFalse(gw.leases.active("host"))
+        self.assertFalse(adapters[0].connected)
+        # Kill likewise; clear_kill is granting-like and stays killed.
+        gw2, svc2, adapters2, _ = make()
+        arm_open(gw2, svc2)
+        orig = self._fail_audit(gw2, {"kill", "session_close", "stop"})
+        gw2.kill()
+        self.assertTrue(gw2.leases.killed)
+        self.assertFalse(gw2.leases.active("host"))
+        self.assertFalse(adapters2[0].connected)
+        gw2.audit.append = orig
+        self._fail_audit(gw2, {"kill_clear"})
+        with self.assertRaises(OSError):
+            gw2.leases.clear_kill()
+        self.assertTrue(gw2.leases.killed)
 
 
 class TestFakeCliIntegration(unittest.TestCase):

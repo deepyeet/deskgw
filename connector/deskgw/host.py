@@ -46,7 +46,10 @@ def _tailnet_host(host):
     """Same pinning rule as validate_relay_url: *.ts.net FQDN or tailnet IP.
     Bare MagicDNS, LAN and public addresses refused. Loopback refused for
     host RDP (that would be the Pi itself)."""
-    host = (host or "").strip().lower()
+    if not isinstance(host, str):
+        raise PolicyError("host_rdp.host must be a tailnet FQDN (*.ts.net) "
+                          "or tailnet IP")
+    host = host.strip().lower()
     if host.endswith(".ts.net") and len(host) > len(".ts.net"):
         return host
     try:
@@ -79,57 +82,86 @@ class HostConfig:
     runtime_dir: str = "/run/deskgw"
     credential_version: int = 0
 
+    # Field types, checked for every present field even when disabled
+    # (review M2): a malformed host_rdp must raise PolicyError so __main__
+    # fails closed with the lr API up, never TypeError/AttributeError
+    # crashing the whole gateway. bool is not an int here; "yes"/1 is not
+    # a bool.
+    _STR_FIELDS = ("host", "username", "domain", "cert_sha256", "binary",
+                   "binary_sha256", "password_file", "runtime_dir")
+    _INT_FIELDS = ("port", "width", "height", "lease_max_minutes",
+                   "shot_ttl_seconds", "credential_version")
+
     @classmethod
     def from_dict(cls, doc):
-        """Absent/None/enabled:false -> disabled config (current behaviour).
-        Enabled -> every field validated, fail closed with PolicyError."""
-        if not doc:
+        """Absent/None/{} / enabled:false -> disabled config (current
+        behaviour). Enabled -> every field validated, fail closed with
+        PolicyError. Wrong-typed fields are refused even when disabled."""
+        if doc is None or doc == {}:
             return cls(enabled=False)
         if not isinstance(doc, dict):
             raise PolicyError("host_rdp must be an object")
         known = {f.name for f in cls.__dataclass_fields__.values()}
         if set(doc) - known:
             raise PolicyError(f"host_rdp unknown fields: {sorted(set(doc) - known)}")
+        if "enabled" in doc and not isinstance(doc["enabled"], bool):
+            raise PolicyError("host_rdp.enabled must be true or false")
+        for name in cls._STR_FIELDS:
+            if name in doc and not isinstance(doc[name], str):
+                raise PolicyError(f"host_rdp.{name} must be a string")
+        for name in cls._INT_FIELDS:
+            if name in doc and (not isinstance(doc[name], int)
+                                or isinstance(doc[name], bool)):
+                raise PolicyError(f"host_rdp.{name} must be an integer")
         cfg = cls(**{k: doc[k] for k in doc})
         if not cfg.enabled:
             return cls(enabled=False,
                        password_file=cfg.password_file,
                        lease_max_minutes=cfg.lease_max_minutes
-                       if isinstance(cfg.lease_max_minutes, int)
-                       and 1 <= cfg.lease_max_minutes <= 60 else 60)
+                       if 1 <= cfg.lease_max_minutes <= 60 else 60)
         cfg.validate()
         return cfg
 
     def validate(self):
+        # Direct construction bypasses from_dict, so re-check types here;
+        # every check below assumes str/int and must not raise TypeError.
+        if not isinstance(self.enabled, bool):
+            raise PolicyError("host_rdp.enabled must be true or false")
+        for name in self._STR_FIELDS:
+            if not isinstance(getattr(self, name), str):
+                raise PolicyError(f"host_rdp.{name} must be a string")
+        for name in self._INT_FIELDS:
+            v = getattr(self, name)
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise PolicyError(f"host_rdp.{name} must be an integer")
         _tailnet_host(self.host)
-        if not isinstance(self.port, int) or isinstance(self.port, bool) \
-                or not 1 <= self.port <= 65535:
+        if not 1 <= self.port <= 65535:
             raise PolicyError("host_rdp.port bad")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@\\-]{0,63}",
-                            self.username or ""):
+                            self.username):
             raise PolicyError("host_rdp.username bad")
         if self.domain and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
                                             self.domain):
             raise PolicyError("host_rdp.domain bad")
-        if not _HEX64.match(self.cert_sha256 or ""):
+        if not _HEX64.match(self.cert_sha256):
             raise PolicyError("host_rdp.cert_sha256 must be 64 lowercase hex (pinned)")
         if not Path(self.binary).is_absolute():
             raise PolicyError("host_rdp.binary must be absolute")
-        if not _HEX64.match(self.binary_sha256 or ""):
+        if not _HEX64.match(self.binary_sha256):
             raise PolicyError("host_rdp.binary_sha256 pin is mandatory for host")
         pw = Path(self.password_file)
         if not pw.is_absolute() or ":" in str(pw):
             raise PolicyError("host_rdp.password_file must be an absolute overlay path")
         if not (320 <= self.width <= 7680 and 240 <= self.height <= 4320):
             raise PolicyError("host_rdp width/height out of adapter bounds")
-        if not isinstance(self.lease_max_minutes, int) \
-                or not 1 <= self.lease_max_minutes <= 60:
+        if not 1 <= self.lease_max_minutes <= 60:
             raise PolicyError("host_rdp.lease_max_minutes must be 1..60")
-        if not isinstance(self.shot_ttl_seconds, int) \
-                or not 10 <= self.shot_ttl_seconds <= 3600:
+        if not 10 <= self.shot_ttl_seconds <= 3600:
             raise PolicyError("host_rdp.shot_ttl_seconds must be 10..3600")
         if not Path(self.runtime_dir).is_absolute():
             raise PolicyError("host_rdp.runtime_dir must be absolute")
+        if self.credential_version < 0:
+            raise PolicyError("host_rdp.credential_version must be >= 0")
         return self
 
     def target_config(self, mode):
@@ -188,18 +220,26 @@ class ScreenshotCache:
                 break
             self._shots.pop(next(iter(self._shots)))
 
-    def put(self, data, epoch, region, width, height):
-        shot = Shot(shot_id="s_host_" + secrets.token_hex(16), data=data,
+    def make(self, data, epoch, region, width, height):
+        """Build a Shot (id/hash) without caching it, so the caller can
+        audit and revalidate the lease before the frame becomes fetchable
+        (review B2: STOP mid-capture must not repopulate the cache)."""
+        return Shot(shot_id="s_host_" + secrets.token_hex(16), data=data,
                     sha256=hashlib.sha256(data).hexdigest(), epoch=epoch,
                     region=tuple(region) if region else None,
                     width=width, height=height,
                     expires=self.clock() + self.ttl)
+
+    def store(self, shot):
         with self._lock:
             self._shots[shot.shot_id] = shot
             self._prune_locked()
             if shot.shot_id not in self._shots:
                 raise HostError(413, "SHOT_TOO_LARGE")
         return shot
+
+    def put(self, data, epoch, region, width, height):
+        return self.store(self.make(data, epoch, region, width, height))
 
     def get(self, shot_id):
         with self._lock:
@@ -233,7 +273,8 @@ class OwnerAuth:
     IDLE_SECONDS = 900
 
     def __init__(self, token_sha256=None, clock=time.time):
-        if token_sha256 is not None and not _HEX64.match(token_sha256):
+        if token_sha256 is not None and (not isinstance(token_sha256, str)
+                                         or not _HEX64.match(token_sha256)):
             raise PolicyError("owner token sha256 must be 64 lowercase hex")
         self._hash = bytes.fromhex(token_sha256) if token_sha256 else None
         self.clock = clock
@@ -312,6 +353,14 @@ class HostService:
         self.cache = ScreenshotCache(ttl=config.shot_ttl_seconds, clock=clock)
         self._op_lock = threading.Lock()
         self._cancel = threading.Event()
+        # _state_lock + _gen linearize STOP/teardown against connect,
+        # screenshot-cache store and live-view creation (review B1/B2):
+        # teardown bumps _gen and clears the cache under the lock; an op
+        # that started under an older _gen drops its result instead of
+        # returning/caching it. Never call leases.get() under this lock
+        # (sweep callbacks re-enter teardown).
+        self._state_lock = threading.Lock()
+        self._gen = 0
         self._adapter = None
         self._connect_failures = 0
         self._view = None  # {lease_id, epoch, frames, started}
@@ -331,54 +380,96 @@ class HostService:
         if scope == "host":
             self._teardown(f"lease_{why}", revoke=False)
 
+    def _begin_teardown(self):
+        """Atomically invalidate in-flight ops and detach the adapter.
+        Returns (adapter, view). Disconnect/audit happen outside the lock
+        so STOP never queues behind a capture or an audit fsync."""
+        self._cancel.set()
+        with self._state_lock:
+            self._gen += 1
+            adapter, self._adapter = self._adapter, None
+            view, self._view = self._view, None
+            self.cache.clear()
+        return adapter, view
+
+    def _disconnect(self, adapter):
+        if adapter is None:
+            return
+        cancel = getattr(adapter, "cancel_current", None)
+        if cancel is not None:
+            try:
+                if cancel():
+                    self.gw.audit.append("daemon_kill", {
+                        "target": "host",
+                        "epoch": self.gw.sessions.get("host")["epoch"]})
+            except Exception:
+                pass
+        try:
+            adapter.disconnect()
+        except Exception:
+            pass
+
     def _teardown(self, why, revoke=True, source=None):
         """Cancel input, disconnect, clear cache. Idempotent; safe from any
         state including CONNECTING/LOST. Does not take the op lock (STOP
-        must halt input within 2s, not queue behind a batch)."""
-        self._cancel.set()
-        adapter, self._adapter = self._adapter, None
-        if adapter is not None:
-            cancel = getattr(adapter, "cancel_current", None)
-            if cancel is not None:
-                try:
-                    if cancel():
-                        self.gw.audit.append("daemon_kill", {
-                            "target": "host",
-                            "epoch": self.gw.sessions.get("host")["epoch"]})
-                except Exception:
-                    pass
-            try:
-                adapter.disconnect()
-            except Exception:
-                pass
-        self.cache.clear()
-        self._end_view()
-        if self.gw.sessions.get("host")["state"] in ("READY", "CONNECTING"):
-            self.gw.sessions.close("host", why)  # LOST stays LOST until reopen
-        if revoke:
-            self.gw.leases.revoke_host(why)
+        must halt input within 2s, not queue behind a batch). Revoke is
+        attempted even if session-close/audit fails (review M3)."""
+        adapter, view = self._begin_teardown()
+        try:
+            self._disconnect(adapter)
+            self._end_view(view)
+            if self.gw.sessions.get("host")["state"] in ("READY", "CONNECTING"):
+                self.gw.sessions.close("host", why)  # LOST stays LOST
+        finally:
+            if revoke:
+                self.gw.leases.revoke_host(why)
 
     def stop(self, source="ctl", revoke=True):
         lease = self.gw.leases.get("host")
         was_active = lease is not None or self._adapter is not None or \
             self.gw.sessions.get("host")["state"] != "CLOSED"
         self._teardown(f"stop:{source}", revoke=revoke)
-        self.gw.audit.append("stop", {"scope": "host", "source": source,
-                                      "lease_id": lease.get("lease_id")
-                                      if lease else None})
+        try:
+            self.gw.audit.append("stop", {"scope": "host", "source": source,
+                                          "lease_id": lease.get("lease_id")
+                                          if lease else None})
+        except Exception:
+            pass  # STOP already effected; audit loss must not undo it (M3)
         return was_active
 
-    def _lost(self, why):
-        adapter, self._adapter = self._adapter, None
+    def _lost(self, why, gen=None, adapter=None):
+        """Session lost. Guarded by gen/adapter identity so a stale op
+        failing after STOP+re-arm cannot revoke the new lease or flip a
+        healthy new session to LOST."""
+        with self._state_lock:
+            if gen is not None and gen != self._gen:
+                return False
+            if adapter is not None and adapter is not self._adapter:
+                return False
+            self._gen += 1
+            current, self._adapter = self._adapter, None
+            view, self._view = self._view, None
+            self.cache.clear()
         self._cancel.set()
-        if adapter is not None:
-            try:
-                adapter.disconnect()
-            except Exception:
-                pass
-        self.cache.clear()
-        self._end_view()
-        self.gw.sessions.lost("host", why)  # revokes lease via callback-safe path
+        try:
+            if current is not None:
+                try:
+                    current.disconnect()
+                except Exception:
+                    pass
+            self._end_view(view)
+            self.gw.sessions.lost("host", why)  # revokes lease
+        finally:
+            self.gw.leases.revoke_host("session_lost")
+        return True
+
+    def _lease_current(self, lease_id):
+        lease = self.gw.leases.get("host")  # may sweep -> teardown -> _gen++
+        return lease is not None and lease.get("lease_id") == lease_id \
+            and not self.gw.leases.killed
+
+    def _stopped(self, gen):
+        return self._cancel.is_set() or gen != self._gen
 
     # -- status / session -------------------------------------------------
     def status(self):
@@ -413,46 +504,103 @@ class HostService:
     def _open_locked(self, lease):
         if lease["mode"] == "control":
             self._require_imaging()
-        self._cancel.clear()
-        opened = self.gw.sessions.open("host", mode=lease["mode"],
-                                       lease_id=lease["lease_id"])
-        adapter = self._factory(lease["mode"])
+        if not self._lease_current(lease["lease_id"]):
+            raise HostError(403, "LEASE_REQUIRED")
+        with self._state_lock:
+            self._cancel.clear()
+            gen = self._gen
+        if not self._lease_current(lease["lease_id"]):
+            raise HostError(403, "LEASE_REQUIRED")
         try:
+            opened = self.gw.sessions.open("host", mode=lease["mode"],
+                                           lease_id=lease["lease_id"])
+        except PolicyError as e:
+            # Audit failure opens nothing (M3); wrong state is a conflict.
+            if self.gw.sessions.get("host")["state"] in ("READY", "CONNECTING"):
+                raise HostError(409, "SESSION_NOT_READY", str(e)) from None
+            raise HostError(502, "CONNECT_FAILED", type(e).__name__) from None
+        epoch = opened["epoch"]
+        adapter = None
+
+        def stopped_now():
+            sess = self.gw.sessions.get("host")
+            return self._stopped(gen) or sess["epoch"] != epoch \
+                or not self._lease_current(lease["lease_id"])
+
+        def abort(adapter, why):
+            """Disconnect a just-connected adapter and close CONNECTING/
+            READY for this epoch; never leave an orphan session (B1)."""
+            if adapter is not None:
+                with self._state_lock:
+                    if self._adapter is adapter:
+                        self._adapter = None
+                try:
+                    adapter.disconnect()
+                except Exception:
+                    pass
+            sess = self.gw.sessions.get("host")
+            if sess["epoch"] == epoch and sess["state"] in (
+                    "CONNECTING", "READY"):
+                self.gw.sessions.close("host", why)
+
+        try:
+            # Factory inside the failure path (review M1): a pin mismatch
+            # or missing binary must close CONNECTING, not wedge it.
+            adapter = self._factory(lease["mode"])
+            with self._state_lock:
+                if self._stopped(gen):
+                    raise HostError(409, "STOPPED")
+                # Assign BEFORE connect (review B1) so STOP during
+                # CONNECTING can cancel/disconnect this adapter.
+                self._adapter = adapter
             adapter.connect()
             probe = adapter.status()
             if not isinstance(probe, str) or probe.lower() not in (
                     "ready", "connected", "ok"):
                 raise HostError(502, "CONNECT_FAILED", f"status probe: {probe!r}")
         except Exception as e:
-            try:
-                adapter.disconnect()
-            except Exception:
-                pass
-            self.gw.sessions.close("host", "connect_failed")
+            if stopped_now():
+                abort(adapter, "stopped_during_connect")
+                raise HostError(409, "STOPPED") from None
+            abort(adapter, "connect_failed")
             self._connect_failures += 1
             if self._connect_failures >= MAX_CONNECT_FAILURES:
                 self._connect_failures = 0
                 self.gw.leases.revoke_host("connect_failures")
-            if isinstance(e, HostError):
+            if isinstance(e, HostError) and e.code == "CONNECT_FAILED":
                 raise
             raise HostError(502, "CONNECT_FAILED", type(e).__name__) from None
+        # STOP/revoke may have landed while connect() was in flight and
+        # disconnect() already ran against a not-yet-connected adapter:
+        # revalidate before READY, disconnect on any mismatch (B1).
+        if stopped_now() or self._adapter is not adapter:
+            abort(adapter, "stopped_during_connect")
+            raise HostError(409, "STOPPED")
+        try:
+            ready = self.gw.sessions.ready("host")
+        except Exception:
+            abort(adapter, "connect_failed")
+            if stopped_now():
+                raise HostError(409, "STOPPED") from None
+            raise HostError(502, "CONNECT_FAILED", "ready_failed") from None
+        if stopped_now() or self._adapter is not adapter \
+                or self.gw.sessions.get("host")["state"] != "READY":
+            abort(adapter, "stopped_during_connect")
+            raise HostError(409, "STOPPED")
         self._connect_failures = 0
-        self._adapter = adapter
-        ready = self.gw.sessions.ready("host")
         return {"state": "READY", "epoch": ready["epoch"],
                 "lease_id": lease["lease_id"], "mode": lease["mode"]}
 
     def session_close(self):
         self._require_enabled()
         self._require_lease("view")
-        adapter, self._adapter = self._adapter, None
+        adapter, view = self._begin_teardown()
         if adapter is not None:
             try:
                 adapter.disconnect()
             except Exception:
                 pass
-        self.cache.clear()
-        self._end_view()
+        self._end_view(view)
         sess = self.gw.sessions.close("host", "client_close")
         return {"state": "CLOSED", "epoch": sess["epoch"]}
 
@@ -475,21 +623,32 @@ class HostService:
             raise HostError(501, "IMAGING_UNAVAILABLE",
                             "Pillow required for control/region/live view")
 
-    def _capture(self):
-        """Fresh full frame; adapter error -> LOST (lease revoked)."""
+    def _capture(self, adapter=None, gen=None):
+        """Fresh full frame from a bound adapter; adapter error -> LOST
+        (lease revoked), unless STOP/teardown already superseded this op
+        (gen changed), in which case STOPPED and no state is touched."""
+        adapter = adapter if adapter is not None else self._adapter
+        if adapter is None:
+            raise HostError(409, "STOPPED")
         try:
-            data = self._adapter.screenshot()
+            data = adapter.screenshot()
         except Exception as e:
-            self._lost("screenshot_failed")
+            if gen is not None and self._stopped(gen):
+                raise HostError(409, "STOPPED") from None
+            self._lost("screenshot_failed", gen=gen, adapter=adapter)
             raise HostError(502, "SESSION_LOST", type(e).__name__) from None
         from desklib.imaging import png_size
         try:
             w, h = png_size(data)
         except Exception:
-            self._lost("bad_frame")
+            if gen is not None and self._stopped(gen):
+                raise HostError(409, "STOPPED") from None
+            self._lost("bad_frame", gen=gen, adapter=adapter)
             raise HostError(502, "SESSION_LOST", "frame is not PNG") from None
         if (w, h) != (self.cfg.width, self.cfg.height):
-            self._lost("frame_size_mismatch")
+            if gen is not None and self._stopped(gen):
+                raise HostError(409, "STOPPED") from None
+            self._lost("frame_size_mismatch", gen=gen, adapter=adapter)
             raise HostError(502, "SESSION_LOST",
                             f"frame {w}x{h} != configured "
                             f"{self.cfg.width}x{self.cfg.height}")
@@ -516,7 +675,15 @@ class HostService:
                 if type(e).__name__ != "PolicyError":
                     raise
                 raise HostError(400, "BAD_REGION", str(e)) from None
-        data = self._capture()
+        # Bind adapter/gen/epoch at capture start; revalidate after
+        # capture (review B2): STOP mid-capture drops the frame -- it is
+        # neither returned nor cached for a later lease.
+        gen, adapter = self._gen, self._adapter
+        if adapter is None or not self._lease_current(lease["lease_id"]) \
+                or self.gw.sessions.get("host") != {
+                    "state": "READY", "epoch": sess["epoch"]}:
+            raise HostError(409, "STOPPED")
+        data = self._capture(adapter, gen)
         w, h = self.cfg.width, self.cfg.height
         if region is not None:
             try:
@@ -524,11 +691,24 @@ class HostService:
             except ImagingUnavailable:
                 raise HostError(501, "REGION_UNAVAILABLE") from None
             w, h = region[2], region[3]
-        shot = self.cache.put(data, sess["epoch"], region, w, h)
+        if self._stopped(gen) or not self._lease_current(lease["lease_id"]):
+            raise HostError(409, "STOPPED")
+        shot = self.cache.make(data, sess["epoch"], region, w, h)
+        # Audit before the frame becomes fetchable; failure returns nothing.
         self.gw.audit.append("screenshot", {
             "shot_id": shot.shot_id, "sha256": shot.sha256,
             "bytes": len(data), "region": list(region) if region else None,
             "epoch": sess["epoch"], "lease_id": lease["lease_id"]})
+        # Final linearization vs teardown: store only if no STOP/lease-end
+        # landed during capture/crop/audit. Teardown bumps _gen and clears
+        # the cache under this same lock, so a dropped frame can never
+        # repopulate the cache after the clear.
+        with self._state_lock:
+            sess_now = self.gw.sessions.get("host")
+            if self._stopped(gen) or self._adapter is not adapter \
+                    or sess_now != {"state": "READY", "epoch": sess["epoch"]}:
+                raise HostError(409, "STOPPED")
+            self.cache.store(shot)
         return shot
 
     def get_shot(self, shot_id):
@@ -566,11 +746,11 @@ class HostService:
         finally:
             self._op_lock.release()
 
-    def _stale_check(self, doc, sess):
+    def _stale_check(self, doc, sess, gen=None, adapter=None):
         base = self.cache.get(doc["base_shot"])
         if base is None or base.epoch != sess["epoch"]:
             raise HostError(409, "STALE_VIEW", "base_shot missing/expired/old epoch")
-        fresh = self._capture()
+        fresh = self._capture(adapter, gen)
         # Patch around first targeted op; full frame if none (type/key/wait).
         target = next(((op["x"], op["y"]) for op in doc["ops"]
                        if "x" in op and "y" in op), None)
@@ -603,7 +783,8 @@ class HostService:
 
     def _batch_locked(self, doc, lease, sess):
         from desklib.batch import redacted_batch_summary
-        base = self._stale_check(doc, sess)  # zero input sent if stale
+        gen, adapter = self._gen, self._adapter
+        base = self._stale_check(doc, sess, gen, adapter)  # zero input if stale
         # Intent audit BEFORE any input; failure is fail-closed.
         self.gw.audit.append("batch_intent", {
             "ops": redacted_batch_summary(doc), "base_shot": base.shot_id,
@@ -616,14 +797,14 @@ class HostService:
             if self._cancel.is_set() or self.gw.leases.killed:
                 error = "STOPPED"
                 break
-            if self.gw.leases.get("host") is None:
+            if not self._lease_current(lease["lease_id"]):
                 error = "LEASE_EXPIRED"
                 break
             if self.clock() > deadline:
                 error = "BATCH_DEADLINE"
                 break
             try:
-                self._run_op(op, deadline)
+                self._run_op(op, deadline, gen, adapter)
             except _WaitTimeout:
                 error = "WAIT_TIMEOUT"
                 break
@@ -631,9 +812,12 @@ class HostService:
                 error = e.code
                 break
             except Exception as e:
-                # Timed-out / failed input: outcome unknown, session untrusted.
-                error = "OUTCOME_UNKNOWN"
-                self._lost("input_failed")
+                if self._stopped(gen):
+                    error = "STOPPED"  # STOP killed the op; teardown owns state
+                else:
+                    # Timed-out/failed input: outcome unknown, untrusted.
+                    error = "OUTCOME_UNKNOWN"
+                    self._lost("input_failed", gen=gen, adapter=adapter)
                 break
             completed += 1
             self.gw.leases.touch("host")
@@ -654,8 +838,10 @@ class HostService:
                 "shot_id": shot_id, "shot_sha256": shot_sha,
                 "epoch": sess["epoch"]}
 
-    def _run_op(self, op, deadline):
-        a, kind = self._adapter, op["op"]
+    def _run_op(self, op, deadline, gen=None, adapter=None):
+        a, kind = adapter if adapter is not None else self._adapter, op["op"]
+        if a is None:
+            raise HostError(409, "STOPPED")
         if kind == "move":
             a.move(op["x"], op["y"])
         elif kind == "click":
@@ -669,24 +855,26 @@ class HostService:
         elif kind == "key":
             a.key(op["chord"])
         elif kind == "wait_change":
-            if not self._wait(op["timeout_ms"], deadline, stable=False):
+            if not self._wait(op["timeout_ms"], deadline, stable=False,
+                              gen=gen, adapter=a):
                 raise _WaitTimeout()
         elif kind == "wait_stable":
             if not self._wait(op["timeout_ms"], deadline, stable=True,
-                              quiet_ms=op["quiet_ms"]):
+                              quiet_ms=op["quiet_ms"], gen=gen, adapter=a):
                 raise _WaitTimeout()
 
-    def _wait(self, timeout_ms, deadline, stable, quiet_ms=0):
+    def _wait(self, timeout_ms, deadline, stable, quiet_ms=0,
+              gen=None, adapter=None):
         """Poll frames in-gateway; compared and discarded, never cached."""
         from desklib.imaging import pixel_diff_fraction
         end = min(deadline, self.clock() + timeout_ms / 1000.0)
-        prev = self._capture()
+        prev = self._capture(adapter, gen)
         stable_since = self.clock()
         while self.clock() < end:
             if self._cancel.is_set():
                 raise HostError(409, "STOPPED")
             self.sleep(0.2)
-            cur = self._capture()
+            cur = self._capture(adapter, gen)
             changed = pixel_diff_fraction(prev, cur) > 0.001
             if not stable and changed:
                 return True
@@ -700,16 +888,19 @@ class HostService:
 
     # -- owner live view ---------------------------------------------------------
     def live_frame(self):
-        """JPEG frame, try-lock: viewing never delays input or STOP."""
+        """JPEG frame, try-lock: viewing never delays input or STOP.
+        STOP mid-capture/encode drops the frame and does not resurrect
+        the view for a dead lease (review B2)."""
         self._require_enabled()
         lease = self.gw.leases.get("host")
         sess = self.gw.sessions.get("host")
-        if lease is None or sess["state"] != "READY" or self._adapter is None:
+        gen, adapter = self._gen, self._adapter
+        if lease is None or sess["state"] != "READY" or adapter is None:
             raise HostError(409, "NO_ACTIVE_SESSION")
         if not self._op_lock.acquire(blocking=False):
             raise HostError(409, "BUSY")
         try:
-            data = self._capture()
+            data = self._capture(adapter, gen)
         finally:
             self._op_lock.release()
         from desklib.imaging import ImagingUnavailable, jpeg_frame
@@ -717,16 +908,28 @@ class HostService:
             jpeg = jpeg_frame(data, max_width=1280, quality=70)
         except ImagingUnavailable:
             raise HostError(501, "IMAGING_UNAVAILABLE") from None
-        if self._view is None:
-            self._view = {"lease_id": lease["lease_id"], "epoch": sess["epoch"],
-                          "frames": 0, "started": self.clock()}
-            self.gw.audit.append("view_start", {
-                "lease_id": lease["lease_id"], "epoch": sess["epoch"]})
-        self._view["frames"] += 1
+        if self._stopped(gen) or not self._lease_current(lease["lease_id"]):
+            raise HostError(409, "NO_ACTIVE_SESSION")
+        with self._state_lock:
+            sess_now = self.gw.sessions.get("host")
+            if self._stopped(gen) or self._adapter is not adapter \
+                    or sess_now != {"state": "READY", "epoch": sess["epoch"]}:
+                raise HostError(409, "NO_ACTIVE_SESSION")
+            if self._view is None or self._view["lease_id"] != lease["lease_id"] \
+                    or self._view["epoch"] != sess["epoch"]:
+                self._view = {"lease_id": lease["lease_id"],
+                              "epoch": sess["epoch"], "frames": 0,
+                              "started": self.clock()}
+                try:
+                    self.gw.audit.append("view_start", {
+                        "lease_id": lease["lease_id"], "epoch": sess["epoch"]})
+                except Exception:
+                    self._view = None
+                    raise
+            self._view["frames"] += 1
         return jpeg
 
-    def _end_view(self):
-        view, self._view = self._view, None
+    def _end_view(self, view):
         if view is not None:
             try:
                 self.gw.audit.append("view_stop", {
@@ -735,7 +938,6 @@ class HostService:
                     "duration_ms": int((self.clock() - view["started"]) * 1000)})
             except Exception:
                 pass
-
 
 class _WaitTimeout(Exception):
     pass
