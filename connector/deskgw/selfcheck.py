@@ -19,7 +19,7 @@ REASON_CODES = frozenset({
     "BINARY_PIN_MISMATCH", "BINARY_UNREADABLE", "PASSWORD_FILE",
     "DAEMON_START", "CERT_TRUST", "CONNECT_REJECTED", "CONNECT_TIMEOUT",
     "CLI_ERROR", "DESKLIB_MISSING", "PILLOW_MISSING", "RPC_INCOMPATIBLE",
-    "UNKNOWN"})
+    "DISPLAY_UNAVAILABLE", "UNKNOWN"})
 # Only these count toward the three-connect-failure lease revoke (U2):
 # a broken pin/password/daemon/cert is an owner-fixable config fault,
 # not evidence the desktop is refusing us.

@@ -63,7 +63,7 @@ REASON_CODES = frozenset({
     "BINARY_PIN_MISMATCH", "BINARY_UNREADABLE", "PASSWORD_FILE",
     "DAEMON_START", "CERT_TRUST", "CONNECT_REJECTED", "CONNECT_TIMEOUT",
     "CLI_ERROR", "DESKLIB_MISSING", "PILLOW_MISSING", "RPC_INCOMPATIBLE",
-    "UNKNOWN"})
+    "DISPLAY_UNAVAILABLE", "UNKNOWN"})
 
 class AdapterError(Exception):
     """reason (U2) is the only part safe to show over HTTP: a fixed code
