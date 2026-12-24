@@ -251,6 +251,22 @@ class TestHostLease(unittest.TestCase):
         self.assertFalse(gw.leases.active("host"))
         self.assertEqual(len(svc.cache), 0)
 
+    def test_live_view_keeps_lease_idle_still_revokes(self):
+        # U10: owner watching the live view is activity and keeps
+        # the lease; once viewing stops, idle revoke still applies.
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc, minutes=60)
+        clock.t += 500
+        svc.live_frame()
+        clock.t += 500  # 1000s since arm, 500s since last frame
+        gw.leases.sweep()
+        self.assertTrue(gw.leases.active("host"))
+        self.assertEqual(gw.sessions.get("host")["state"], "READY")
+        clock.t += 601  # no frames since: idle revoke as before
+        gw.leases.sweep()
+        self.assertFalse(gw.leases.active("host"))
+        self.assertEqual(gw.sessions.get("host")["state"], "CLOSED")
+
     def test_timer_thread_proactive(self):
         gw, svc, adapters, clock = make()
         arm_open(gw, svc, minutes=1)

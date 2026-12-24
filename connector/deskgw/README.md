@@ -65,7 +65,8 @@ sudo -u deskgw /opt/deskgw/current/bin/deskgwctl arm host --control --minutes 15
 sudo -u deskgw /opt/deskgw/current/bin/deskgwctl revoke host
 ```
 Lease expiry/idle enforced by a 5s timer thread that tears the session
-down proactively. Tests: `python3 -m unittest discover -s deskgw/tests -v`.
+down proactively. Owner live-view frames count as activity and keep the
+lease (U10); status polling does not reset the idle timer. Tests: `python3 -m unittest discover -s deskgw/tests -v`.
 
 Refused input never revokes (U1): the whole batch is validated up front
 against the adapter's own chord/type rules (`BAD_BATCH` + gateway-written

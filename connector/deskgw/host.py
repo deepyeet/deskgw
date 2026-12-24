@@ -1745,6 +1745,11 @@ class HostService:
                     self._view = None
                     raise
             self._view["frames"] += 1
+        # Owner live viewing is activity, not idle (U10): frames
+        # keep the lease alive for as long as the owner watches.
+        # Status polling still does not touch the idle timer (U2),
+        # and expiry/revoke/STOP are unaffected.
+        self.gw.leases.touch_if("host", lease["lease_id"])
         return jpeg
 
     def _end_view(self, view):

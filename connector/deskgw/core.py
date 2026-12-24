@@ -473,6 +473,17 @@ class LeaseManager:
             if lease is not None:
                 lease["last_used"] = self.clock()
 
+    def touch_if(self, scope, lease_id):
+        """Reset the idle timer only if `lease_id` is still the
+        current lease (U10): activity under a lease that has since
+        been replaced must not keep its successor alive."""
+        with self._lock:
+            lease = self._leases.get(scope)
+            if lease is not None and lease.get("lease_id") == lease_id:
+                lease["last_used"] = self.clock()
+                return True
+            return False
+
     def require_any(self, scopes):
         """Authorize if any scope leased."""
         ended = []
