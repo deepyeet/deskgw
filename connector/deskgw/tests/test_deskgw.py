@@ -94,6 +94,77 @@ class TestAudit(unittest.TestCase):
             with self.assertRaises(PolicyError):
                 Gateway(audit_path=path)
 
+    def test_torn_tail_recovered_on_open(self):
+        # U9: crash mid-append leaves invalid bytes with no trailing
+        # newline; that record was never acked, so open truncates it
+        # and the chain continues from the last durable record.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "audit.jsonl")
+            log = AuditLog(path)
+            log.append("kill_clear", {})
+            log.append("kill_clear", {})
+            durable = open(path, "rb").read()
+            with open(path, "ab") as f:
+                f.write(b'{"seq":3,"ts":1,"eve')  # torn, no newline
+            self.assertFalse(AuditLog.verify(path)[0])  # read-only
+            log2 = AuditLog(path)
+            self.assertEqual(log2.seq, 2)
+            self.assertEqual(open(path, "rb").read(), durable)
+            log2.append("kill_clear", {})
+            ok, seq, _ = AuditLog.verify(path)
+            self.assertTrue(ok); self.assertEqual(seq, 3)
+
+    def test_missing_final_newline_repaired(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "audit.jsonl")
+            AuditLog(path).append("kill_clear", {})
+            data = open(path, "rb").read()
+            assert data.endswith(b"\n")
+            open(path, "wb").write(data[:-1])  # hash-valid, no newline
+            log = AuditLog(path)
+            self.assertEqual(log.seq, 1)
+            self.assertTrue(open(path, "rb").read().endswith(b"\n"))
+            log.append("kill_clear", {})
+            self.assertTrue(AuditLog.verify(path)[0])
+
+    def test_partial_write_rolls_back(self):
+        # A short/failed write must not advance seq or leave torn
+        # bytes for the next append to chain onto.
+        import unittest.mock as mock
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "audit.jsonl")
+            log = AuditLog(path)
+            log.append("kill_clear", {})
+            durable = open(path, "rb").read()
+            real_write = os.write
+            calls = []
+
+            def flaky(fd, data):
+                calls.append(1)
+                if len(calls) == 1:
+                    return real_write(fd, data[:10])  # partial
+                raise OSError("disk full")
+            with mock.patch("deskgw.core.os.write", flaky):
+                with self.assertRaises(OSError):
+                    log.append("kill_clear", {})
+            self.assertEqual(log.seq, 1)
+            self.assertEqual(open(path, "rb").read(), durable)
+            log.append("kill_clear", {})  # chain still usable
+            ok, seq, _ = AuditLog.verify(path)
+            self.assertTrue(ok); self.assertEqual(seq, 2)
+
+    def test_symlink_refused_and_mode_tightened(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "audit.jsonl")
+            AuditLog(path).append("kill_clear", {})
+            os.chmod(path, 0o644)
+            AuditLog(path)  # reopen tightens
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            link = os.path.join(d, "link.jsonl")
+            os.symlink(path, link)
+            with self.assertRaises(PolicyError):
+                AuditLog(link)
+
 
 class TestGrant(unittest.TestCase):
     def test_rfc8032_vector(self):

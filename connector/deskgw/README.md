@@ -3,7 +3,11 @@
 Leases (lr-write leased 480m max idle-exempt; host view/control leased
 30m default/60m max/10m idle, no renewal/upgrade, disabled by default),
 session states + epoch, disconnect revokes host lease, kill switch,
-audit JSONL hash-chain (0600, verified on open, per-event schema),
+audit JSONL hash-chain (0600, verified on open, per-event schema;
+U9 durability: append returns only after write-all + fsync, parent-dir
+fsync on create, failed append rolls back or marks the log broken,
+torn unacked tail truncated on open, complete-but-invalid line refuses,
+symlink/non-regular path refused),
 Ed25519 lr-write grant signing per `../lrcrelay/GRANT.md` (pure-Python
 RFC 8032, stdlib only — `cryptography` not available on Muse VM; verify
 against relay in U4/U0), `deskgwctl` Unix-socket arm/kill/clear/status with

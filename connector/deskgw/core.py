@@ -74,7 +74,22 @@ def _canon(obj) -> bytes:
 
 
 class AuditLog:
-    """Append-only JSONL hash chain. Hash covers seq/ts/event/data/prev."""
+    """Append-only JSONL hash chain. Hash covers seq/ts/event/data/prev.
+
+    Durability (U9): an append returns only after the whole record
+    is written (write loop, never a short os.write) and fsynced,
+    plus a parent-directory fsync when the file is created, so a
+    crash cannot lose an intent the caller acted on or the file
+    entry itself. A failed append rolls the file back to its prior
+    length; if rollback itself fails the log is marked broken and
+    refuses further appends rather than compounding a torn chain.
+    On open, a torn final record (crash mid-append: invalid bytes
+    with no trailing newline, never acknowledged to a caller) is
+    truncated and fsynced; a complete-but-invalid line is tamper or
+    corruption and refuses to open. A hash-valid final record
+    missing only its newline is kept and repaired. Symlink or
+    non-regular audit paths are refused; mode is tightened to 0600.
+    """
 
     def __init__(self, path, clock=time.time):
         self.path = path
@@ -83,11 +98,57 @@ class AuditLog:
         self._lock = threading.Lock()
         self._seq = 0
         self._prev = "0" * 64
-        if path and os.path.exists(path):
-            ok, seq, prev = self.verify(path)
-            if not ok:
-                raise PolicyError("audit chain verification failed on open")
-            self._seq, self._prev = seq, prev
+        self._broken = False
+        if path:
+            self._open_existing()
+
+    def _open_existing(self):
+        import stat as _stat
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return  # created (with directory fsync) on first append
+        if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+            raise PolicyError("audit path must be a regular file, "
+                              "no symlink")
+        ok, seq, prev, valid_len, needs_newline = self._scan(self.path)
+        if not ok:
+            raise PolicyError("audit chain verification failed on open")
+        if valid_len < st.st_size or needs_newline:
+            fd = os.open(self.path, os.O_WRONLY
+                         | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if valid_len < st.st_size:
+                    os.ftruncate(fd, valid_len)  # torn tail, unacked
+                if needs_newline:
+                    os.lseek(fd, 0, os.SEEK_END)
+                    self._write_all(fd, b"\n")
+                os.fchmod(fd, 0o600)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            self._fsync_dir()
+        elif (st.st_mode & 0o777) != 0o600:
+            os.chmod(self.path, 0o600)
+        self._seq, self._prev = seq, prev
+
+    @staticmethod
+    def _write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short audit write")
+            view = view[written:]
+
+    def _fsync_dir(self):
+        parent = os.path.dirname(os.path.abspath(self.path))
+        fd = os.open(parent, os.O_RDONLY
+                     | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     @property
     def head(self):
@@ -116,37 +177,107 @@ class AuditLog:
         if not isinstance(data, dict) or set(data) - allowed:
             raise PolicyError(f"audit data for {event!r} outside schema")
         with self._lock:
+            if self._broken:
+                raise PolicyError(
+                    "audit log broken after a failed append; "
+                    "restart to recover the chain")
             rec = {"seq": self._seq + 1, "ts": int(self.clock()),
                    "event": event, "data": data, "prev": self._prev}
             rec["hash"] = hashlib.sha256(_canon(rec)).hexdigest()
             if self.path:
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                try:
-                    os.write(fd, _canon(rec) + b"\n")
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                self._append_durable(_canon(rec) + b"\n")
             self._seq, self._prev = rec["seq"], rec["hash"]
             return rec
 
+    def _append_durable(self, line):
+        import stat as _stat
+        existed = os.path.lexists(self.path)
+        fd = os.open(self.path,
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            st = os.fstat(fd)
+            if not _stat.S_ISREG(st.st_mode):
+                raise PolicyError("audit path must be a regular file")
+            offset = st.st_size
+            try:
+                os.fchmod(fd, 0o600)
+                self._write_all(fd, line)
+                os.fsync(fd)
+                if not existed or offset == 0:
+                    self._fsync_dir()
+            except BaseException:
+                # Roll back any partial/torn bytes so the next
+                # append starts at a record boundary. If rollback
+                # fails, refuse all further appends (broken) rather
+                # than chain onto unknown bytes.
+                try:
+                    os.ftruncate(fd, offset)
+                    os.fsync(fd)
+                except Exception:
+                    self._broken = True
+                raise
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _scan(path):
+        """(ok, seq, prev, valid_len, needs_newline). ok=False only
+        for a complete-but-invalid line; a torn final segment (no
+        trailing newline) ends the valid prefix at valid_len."""
+        with open(path, "rb") as f:
+            data = f.read()
+        seq, prev, offset = 0, "0" * 64, 0
+        while offset < len(data):
+            nl = data.find(b"\n", offset)
+            complete = nl != -1
+            segment = data[offset:nl] if complete else data[offset:]
+            rec = AuditLog._valid_record(segment, seq, prev)
+            if rec is None:
+                if complete:
+                    return False, seq, prev, offset, False
+                return True, seq, prev, offset, False  # torn tail
+            seq, prev = rec["seq"], rec["hash"]
+            if not complete:
+                return True, seq, prev, len(data), True
+            offset = nl + 1
+        return True, seq, prev, offset, False
+
+    @staticmethod
+    def _valid_record(segment, seq, prev):
+        if not segment.strip():
+            return None
+        try:
+            rec = json.loads(segment)
+        except ValueError:
+            return None
+        if not isinstance(rec, dict) \
+                or not {"seq", "ts", "event", "data", "prev",
+                        "hash"} <= set(rec) \
+                or rec["seq"] != seq + 1 \
+                or isinstance(rec["seq"], bool) \
+                or not isinstance(rec["ts"], int) \
+                or isinstance(rec["ts"], bool) \
+                or not isinstance(rec["event"], str) \
+                or not isinstance(rec["data"], dict) \
+                or rec["prev"] != prev \
+                or not isinstance(rec["hash"], str):
+            return None
+        h = rec.pop("hash")
+        if hashlib.sha256(_canon(rec)).hexdigest() != h:
+            return None
+        rec["hash"] = h
+        return rec
+
     @staticmethod
     def verify(path):
-        seq, prev = 0, "0" * 64
-        with open(path, "rb") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    return False, seq, prev
-                h = rec.pop("hash", None)
-                if rec.get("seq") != seq + 1 or rec.get("prev") != prev:
-                    return False, seq, prev
-                if hashlib.sha256(_canon(rec)).hexdigest() != h:
-                    return False, seq, prev
-                seq, prev = rec["seq"], h
-        return True, seq, prev
+        """Read-only chain check: (ok, seq, prev). A torn or
+        newline-missing tail is not ok here; recovery on AuditLog
+        open is what repairs it."""
+        ok, seq, prev, valid_len, needs_newline = AuditLog._scan(path)
+        if needs_newline or valid_len != os.path.getsize(path):
+            return False, seq, prev
+        return ok, seq, prev
 
 
 class LeaseManager:
