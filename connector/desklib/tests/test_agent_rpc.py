@@ -275,6 +275,64 @@ class ReplyDecodeTests(unittest.TestCase):
             self.assertFalse(cm.exception.sent)
 
 
+    def test_total_deadline_not_per_recv(self):
+        # A reply trickled a byte at a time must hit the total
+        # request deadline, not reset it on every recv.
+        reply = framed(status_reply())
+        tmp = tempfile.TemporaryDirectory()
+        path = os.path.join(tmp.name, "agent.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path); os.chmod(path, 0o600); srv.listen(1)
+        def serve():
+            conn, _ = srv.accept()
+            conn.settimeout(2)
+            data = b""
+            while len(data) < 5:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            try:
+                for i in range(len(reply)):
+                    conn.sendall(reply[i:i+1])
+                    time.sleep(0.05)
+            except OSError:
+                pass
+            conn.close()
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            started = time.monotonic()
+            with self.assertRaises(RpcTimeout) as cm:
+                AgentRpc(path, timeout_s=0.25).status()
+            self.assertTrue(cm.exception.sent)
+            self.assertLess(time.monotonic() - started, 0.8)
+        finally:
+            thread.join(timeout=3); srv.close(); tmp.cleanup()
+
+    def test_registration_before_connect_and_before_send_gate(self):
+        # Socket registers before connect and unregisters by
+        # identity; before_send refusal sends nothing (STOP race).
+        server = OneShotServer(framed(status_reply()))
+        events = []
+        def on_socket(sock, registered):
+            events.append((sock, registered))
+        def before_send():
+            raise RpcTransportError("cancelled before send",
+                                    sent=False)
+        try:
+            with self.assertRaises(RpcTransportError) as cm:
+                server.rpc(on_socket=on_socket,
+                           before_send=before_send).unicode_text(
+                               "secret")
+            self.assertFalse(cm.exception.sent)
+            self.assertEqual([r for _, r in events], [True, False])
+            self.assertIs(events[0][0], events[1][0])
+        finally:
+            server.close()
+        self.assertIn(server.received, (b"", None))
+
+
 class PeerUidTests(unittest.TestCase):
     def test_wrong_peer_uid_sends_nothing(self):
         # Socket file passes the lstat gate (patched owner), but the

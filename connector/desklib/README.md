@@ -18,5 +18,9 @@ RPC status must match it or connect fails RPC_INCOMPATIBLE (U7, no CLI
 typing fallback). Screenshot/input/status/wait go over the daemon Unix
 socket (agent_rpc.py: eight typed requests, golden-byte tested, peer
 uid checked before sending, typed text never in argv/logs/exceptions;
-typed daemon refusal = OP_NOT_SENT/TYPE_PARTIAL, lease kept).
+typed daemon refusal = OP_NOT_SENT (nothing in the op accepted) /
+OP_PARTIAL (earlier messages in the op landed) / TYPE_PARTIAL,
+lease kept; an unconfirmed button/modifier release is
+outcome-unknown. RPC timeouts are total request deadlines, and
+the socket registers for STOP before connect).
 disconnect also stops the daemon.

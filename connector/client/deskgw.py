@@ -465,7 +465,9 @@ def normalize_ops(ops, width=DESKTOP_W, height=DESKTOP_H):
             return
         mods = op["mods"]
         if not isinstance(mods, list) \
-                or any(m not in ("ctrl", "shift", "alt") for m in mods) \
+                or any(not isinstance(m, str)
+                       or m not in ("ctrl", "shift", "alt")
+                       for m in mods) \
                 or len(set(mods)) != len(mods):
             raise HelperError(
                 "BAD_OPS",

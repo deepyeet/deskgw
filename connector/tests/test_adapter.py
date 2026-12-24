@@ -514,6 +514,65 @@ class InputVocabU8Tests(unittest.TestCase):
         with self.assertRaises(InputNotSent):
             a.type_text("\nabc")
 
+    def test_u7u8_review_partial_accounting_and_releases(self):
+        # Move accepted, button press typed-refused: OP_PARTIAL,
+        # accepted=1, and no release for a press that never landed.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["mouse_button"]=RpcError(
+            "Unavailable","session input channel is full")
+        with self.assertRaises(InputNotSent) as cm:
+            a.click(10,20)
+        self.assertEqual((cm.exception.code,cm.exception.accepted),
+                         ("OP_PARTIAL",1))
+        self.assertEqual([c[0] for c in stub.calls],
+                         ["mouse_move","mouse_button"])
+        # Scroll: move + one notch accepted, second refused.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["wheel"]=[None,RpcError(
+            "Unavailable","session input channel is full")]
+        with self.assertRaises(InputNotSent) as cm:
+            a.scroll(5,5,0,2)
+        self.assertEqual((cm.exception.code,cm.exception.accepted),
+                         ("OP_PARTIAL",2))
+        # Transport failure before sending anything: not-sent.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["mouse_move"]=RpcTransportError(
+            "daemon socket unavailable",sent=False)
+        with self.assertRaises(InputNotSent) as cm:
+            a.click(10,20)
+        self.assertEqual((cm.exception.code,cm.exception.accepted),
+                         ("OP_NOT_SENT",0))
+        # Daemon vanishing mid-op after the move landed: unknown.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["mouse_button"]=RpcTransportError(
+            "daemon socket unavailable",sent=False)
+        with self.assertRaises(AdapterError) as cm:
+            a.click(10,20)
+        self.assertNotIsInstance(cm.exception,InputNotSent)
+        # Unconfirmed button release after an accepted press:
+        # outcome-unknown, never OP_PARTIAL (button may stay held).
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["mouse_button"]=[None,RpcError(
+            "Unavailable","session input channel is full")]
+        with self.assertRaises(AdapterError) as cm:
+            a.click(10,20)
+        self.assertNotIsInstance(cm.exception,InputNotSent)
+        # Unconfirmed mods release after a completed click: unknown.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["key_batch"]=[None,RpcError(
+            "Unavailable","session input channel is full")]
+        with self.assertRaises(AdapterError) as cm:
+            a.click(10,20,mods=["ctrl"])
+        self.assertNotIsInstance(cm.exception,InputNotSent)
+        # Unhashable mods element: PolicyError, not TypeError.
+        a,stub=rpc_adapter(profile="vm")
+        with self.assertRaises(PolicyError):
+            a.click(1,1,mods=[["ctrl"]])
+        with self.assertRaises(PolicyError):
+            a.drag(1,1,2,2,mods=[{"ctrl":1}])
+        self.assertEqual(stub.calls,[])
+
+
 class FakeIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); td=Path(self.tmp.name)

@@ -148,19 +148,28 @@ class PolicyError(AdapterError):
     """Requested operation is outside the positive allowlist."""
 class InputNotSent(AdapterError):
     """Typed daemon error reply (U7): the input message was refused
-    before queueing, so the op (or its remaining messages) definitely
-    did not reach the session. The host reports OP_NOT_SENT and
-    keeps the lease. `code` is the host result code."""
+    before queueing, so that message definitely did not reach the
+    session. Per-op accounting (U7/U8 review): a multi-message op
+    (click = move+press+release, drag, scroll notches) may already
+    have delivered earlier messages when a later one is refused;
+    `accepted` counts them and the host code is OP_PARTIAL then,
+    OP_NOT_SENT only when nothing in the op was accepted. Either
+    way the daemon answered, so the host keeps the lease."""
     code = "OP_NOT_SENT"
-    def __init__(self, message="input not sent"):
+    def __init__(self, message="input not sent", accepted=0):
         super().__init__(message, reason="CLI_ERROR")
+        self.accepted = accepted
+        if accepted:
+            self.code = "OP_PARTIAL"
 class TypePartial(InputNotSent):
     """A later type chunk was refused (U7): `typed_chars` characters
     were accepted before the refusal. Host reports TYPE_PARTIAL with
     the count and keeps the lease."""
     code = "TYPE_PARTIAL"
-    def __init__(self, typed_chars):
-        super().__init__(f"type refused after {typed_chars} chars")
+    def __init__(self, typed_chars, accepted=0):
+        super().__init__(f"type refused after {typed_chars} chars",
+                         accepted=accepted)
+        self.code = "TYPE_PARTIAL"
         self.typed_chars = typed_chars
 
 def validate_chord(chord, level):
@@ -196,8 +205,12 @@ def validate_mods(mods, level):
     list in caller order. Empty/None means no modifiers."""
     if mods is None:
         mods = []
+    # isinstance str first: an unhashable element ([["ctrl"]]) must
+    # be a PolicyError, not a TypeError escaping batch validation
+    # as a 500 (U7/U8 review).
     if not isinstance(mods, (list, tuple)) \
-            or any(m not in MOD_KEYS for m in mods) \
+            or any(not isinstance(m, str) or m not in MOD_KEYS
+                   for m in mods) \
             or len(set(mods)) != len(mods):
         raise PolicyError("mods must be a unique subset of ctrl/shift/alt")
     if mods and level != "full":
@@ -363,6 +376,7 @@ class RdpAdapter:
         # delivered" (OUTCOME_UNKNOWN, lease revoked). A typed daemon
         # refusal is InputNotSent instead (U7, also lease kept).
         self.sent = False
+        self._op_accepted = 0  # messages accepted in the current op
         self._cancelled = threading.Event()
         self._tls = threading.local()
         # U7 socket RPC. rpc_factory(path, timeout_s, on_socket) is the
@@ -537,7 +551,8 @@ class RdpAdapter:
             else:
                 self._rpc_client = AgentRpc(
                     path, timeout_s=self._timeout,
-                    on_socket=self._register_rpc_socket)
+                    on_socket=self._register_rpc_socket,
+                    before_send=self._before_rpc_send)
         # Adapter timeout is the per-request socket timeout, even if
         # adjusted after the client was built.
         try:
@@ -546,9 +561,30 @@ class RdpAdapter:
             pass
         return self._rpc_client
 
-    def _register_rpc_socket(self, sock):
+    def _register_rpc_socket(self, sock, registered=True):
+        """STOP registration (U7/U8 review): the socket registers
+        before connect, so cancel_current can always find it; a
+        request that registers after STOP (and is not a release)
+        is refused before sending. Unregister clears only that
+        exact socket, never a newer request's."""
         with self._rpc_lock:
-            self._rpc_sock = sock
+            if registered:
+                self._rpc_sock = sock
+                if self._cancelled.is_set() and not getattr(
+                        self._tls, "rpc_teardown", False):
+                    raise RpcTransportError(
+                        "cancelled before send", sent=False)
+            elif self._rpc_sock is sock:
+                self._rpc_sock = None
+
+    def _before_rpc_send(self):
+        # STOP during connect: shutdown on the then-unconnected
+        # socket was a no-op, so re-check the latch immediately
+        # before the frame is sent. Releases bypass it.
+        if self._cancelled.is_set() and not getattr(
+                self._tls, "rpc_teardown", False):
+            raise RpcTransportError("cancelled before send",
+                                    sent=False)
 
     def _shutdown_rpc_socket(self):
         with self._rpc_lock:
@@ -566,6 +602,7 @@ class RdpAdapter:
         surface as AdapterError (the caller cannot use the frame)."""
         if self._cancelled.is_set() and not teardown:
             raise AdapterError("cancelled")
+        self._tls.rpc_teardown = teardown
         try:
             return fn(self._rpc())
         except RpcError as e:
@@ -577,26 +614,60 @@ class RdpAdapter:
                                  reason="CLI_ERROR") from None
         except RpcTransportError as e:
             raise AdapterError(str(e), reason="CLI_ERROR") from None
+        finally:
+            self._tls.rpc_teardown = False
+
+    def _begin_op(self):
+        self.sent = False
+        self._op_accepted = 0
 
     def _rpc_input(self, fn, teardown=False):
         """Input RPC: a typed error reply means the message was not
-        queued (InputNotSent, lease kept); timeout/broken connection
-        after sending is outcome-unknown (AdapterError). `sent` is
-        set before sending, the safe direction for the U1 line."""
+        queued (InputNotSent/OP_PARTIAL by accepted count, lease
+        kept); a transport failure with sent=False (connect/peer/
+        cancelled before the frame) likewise delivered nothing.
+        Timeout/broken connection after sending, or the daemon
+        vanishing mid-op after earlier messages landed, is
+        outcome-unknown (AdapterError). `sent` is set before
+        sending, the safe direction for the U1 line."""
         if self._cancelled.is_set() and not teardown:
             raise AdapterError("cancelled")
         self.sent = True
+        self._tls.rpc_teardown = teardown
         try:
-            return fn(self._rpc())
+            result = fn(self._rpc())
         except RpcError as e:
             raise InputNotSent(
-                f"daemon refused input ({e.category}): {e.message}"
-            ) from None
-        except RpcTimeout:
+                f"daemon refused input ({e.category}): {e.message}",
+                accepted=self._op_accepted) from None
+        except RpcTimeout as e:
+            if not e.sent and self._op_accepted == 0:
+                raise InputNotSent(
+                    "daemon request timed out before sending",
+                    accepted=0) from None
             raise AdapterTimeout("daemon socket input timed out",
                                  reason="CLI_ERROR") from None
         except RpcTransportError as e:
+            if not e.sent and self._op_accepted == 0:
+                raise InputNotSent(str(e), accepted=0) from None
             raise AdapterError(str(e), reason="CLI_ERROR") from None
+        finally:
+            self._tls.rpc_teardown = False
+        self._op_accepted += 1
+        return result
+
+    def _rpc_release(self, fn):
+        """A release (button/modifier up) that is refused or cannot
+        be delivered may leave state held on the desktop: that is
+        outcome-unknown, never OP_NOT_SENT/OP_PARTIAL, however the
+        press went. Callers decide whether a known-unpressed
+        release failure is secondary to the primary error."""
+        try:
+            return self._rpc_input(fn, teardown=True)
+        except InputNotSent as e:
+            raise AdapterError(
+                f"release not confirmed: {e}",
+                reason="CLI_ERROR") from None
 
     @property
     def current_pid(self):
@@ -871,7 +942,7 @@ class RdpAdapter:
 
     # -- input (daemon socket, U7) ---------------------------------------
     def move(self, x, y):
-        self.sent = False
+        self._begin_op()
         self._move(x, y)
 
     def _move(self, x, y):
@@ -883,9 +954,13 @@ class RdpAdapter:
 
     def _button(self, button, pressed):
         # Releases bypass the cancellation latch: STOP mid-click must
-        # not leave the button held.
-        self._rpc_input(lambda rpc: rpc.mouse_button(button, pressed),
-                        teardown=not pressed)
+        # not leave the button held. An unconfirmed release is
+        # outcome-unknown (_rpc_release), never not-sent.
+        if pressed:
+            self._rpc_input(lambda rpc: rpc.mouse_button(button, True))
+        else:
+            self._rpc_release(
+                lambda rpc: rpc.mouse_button(button, False))
 
     @staticmethod
     def _release(fn):
@@ -905,19 +980,21 @@ class RdpAdapter:
     def _release_mods(self, mods):
         # Releases bypass the cancellation latch (STOP mid-click must
         # not leave modifiers held).
-        self._rpc_input(lambda rpc: rpc.key_batch(
+        self._rpc_release(lambda rpc: rpc.key_batch(
             [("scancode", KEY_SCANCODES[m], False)
-             for m in reversed(mods)]), teardown=True)
+             for m in reversed(mods)]))
 
     def _with_mods(self, mods, fn):
         """Run fn with modifiers held (U8). Releases always run once
         the press may have landed; a typed press refusal pressed
-        nothing, so no release is sent. The original error stays
-        primary over a release failure."""
+        nothing, so no release is sent. A failed release escalates
+        over a typed/partial primary (modifiers may still be held);
+        only an already outcome-unknown primary stays primary."""
         if not mods:
             return fn()
         error = None
         active = False
+        result = None
         try:
             try:
                 self._press_mods(mods)
@@ -927,20 +1004,25 @@ class RdpAdapter:
             except Exception:
                 active = True  # press may have landed: release anyway
                 raise
-            return fn()
+            # No return inside the try: a release failure in the
+            # finally must not be swallowed by a successful fn().
+            result = fn()
         except Exception as e:
             error = e
         finally:
             if active:
                 release_error = self._release(
                     lambda: self._release_mods(mods))
-                if error is None:
+                if release_error is not None and (
+                        error is None
+                        or isinstance(error, InputNotSent)):
                     error = release_error
         if error is not None:
             raise error
+        return result
 
     def click(self, x, y, button="left", count=1, mods=()):
-        self.sent = False
+        self._begin_op()
         self._check_input_allowed()
         _check_coord("x", x, self._cfg.width); _check_coord("y", y, self._cfg.height)
         if button not in ("left", "right", "middle"): raise PolicyError("bad button")
@@ -950,24 +1032,25 @@ class RdpAdapter:
 
         def press_cycles():
             for _ in range(count):
-                error = None
                 try:
                     self._button(button, True)
+                except InputNotSent:
+                    raise  # refused press: nothing held, no release
                 except Exception as e:
-                    error = e
-                # Release even if the press timed out: it may have
-                # been delivered.
-                release_error = self._release(
-                    lambda: self._button(button, False))
-                if error is not None: raise error
-                if release_error is not None: raise release_error
+                    # Press may have been delivered: release, but
+                    # the outcome-unknown primary stays primary.
+                    self._release(lambda: self._button(button, False))
+                    raise e
+                # Press accepted: an unconfirmed release is
+                # outcome-unknown (button may stay held).
+                self._button(button, False)
         self._with_mods(mods, press_cycles)
 
     def drag(self, x1, y1, x2, y2, mods=(), steps=10):
         """Stepped drag (U8): `steps` interpolated moves (1..50,
         default 10) so sliders/scrollbars that track motion see a
         path, not a teleport. steps=1 jumps straight to the end."""
-        self.sent = False
+        self._begin_op()
         self._check_input_allowed()
         for n, v, lim in (("x1", x1, self._cfg.width), ("y1", y1, self._cfg.height),
                           ("x2", x2, self._cfg.width), ("y2", y2, self._cfg.height)):
@@ -979,9 +1062,15 @@ class RdpAdapter:
         self._move(x1, y1)
 
         def press_and_move():
-            error = None
             try:
                 self._button("left", True)
+            except InputNotSent:
+                raise  # refused press: nothing held, no release
+            except Exception as e:
+                self._release(lambda: self._button("left", False))
+                raise e
+            error = None
+            try:
                 for i in range(1, steps + 1):
                     self._move(
                         int((x1 * (steps - i) + x2 * i) / steps + 0.5),
@@ -990,12 +1079,16 @@ class RdpAdapter:
                 error = e
             release_error = self._release(
                 lambda: self._button("left", False))
+            # A failed release escalates over a typed/partial move
+            # failure: the button may still be held.
+            if release_error is not None and (
+                    error is None or isinstance(error, InputNotSent)):
+                raise release_error
             if error is not None: raise error
-            if release_error is not None: raise release_error
         self._with_mods(mods, press_and_move)
 
     def scroll(self, x, y, dx, dy):
-        self.sent = False
+        self._begin_op()
         self._check_input_allowed()
         _check_coord("x", x, self._cfg.width); _check_coord("y", y, self._cfg.height)
         for n, v in (("dx", dx), ("dy", dy)):
@@ -1022,7 +1115,7 @@ class RdpAdapter:
         count. Newline becomes Enter and tab becomes Tab (U8) as
         scancode press+release; CRLF is one Enter, a lone CR is
         Enter too, so Windows line endings never double-fire."""
-        self.sent = False
+        self._begin_op()
         self._check_type_allowed()
         check_type_text(text)
         segments = []  # (kind, value, original_char_count)
@@ -1061,14 +1154,15 @@ class RdpAdapter:
             except InputNotSent:
                 if typed == 0:
                     raise
-                raise TypePartial(typed) from None
+                raise TypePartial(
+                    typed, accepted=self._op_accepted) from None
             typed += count
 
     def key(self, chord):
         """One atomic KeyBatch (press in order, release reversed;
         <=8 events for a <=4-part chord, daemon limit 10): a typed
         refusal means nothing was pressed, so no separate releases."""
-        self.sent = False
+        self._begin_op()
         parts = self._validate_chord(chord)
         events = [("scancode", KEY_SCANCODES[part], True)
                   for part in parts]

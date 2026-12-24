@@ -375,10 +375,16 @@ class HostService:
     """One host session, one op at a time (BUSY), STOP never queues."""
 
     def __init__(self, gateway, config, adapter_factory=None, clock=time.time,
-                 sleep=time.sleep, selfcheck_fn=None, release_file=None):
+                 sleep=time.sleep, selfcheck_fn=None, release_file=None,
+                 monotonic=time.monotonic):
         self.gw = gateway
         self.cfg = config
         self.clock, self.sleep = clock, sleep
+        # Durations/deadlines/pacing run on monotonic, never the
+        # wall/lease clock (U7/U8 review): an NTP step must not
+        # stretch a wait or expire a batch early. Tests inject a
+        # fake monotonic tied to their fake clock+sleep.
+        self._monotonic = monotonic
         self._selfcheck_fn = selfcheck_fn
         self._release_file = release_file
         self._factory = adapter_factory or config.adapter_factory()
@@ -1199,11 +1205,18 @@ class HostService:
         if coord_index is not None:
             first = ops[coord_index]
             target = (first["x"], first["y"])
-            points = [target]
-            if first["op"] == "drag":
-                points.append((first["x2"], first["y2"]))
-            if base.region is not None:
-                rx, ry, rw, rh = base.region
+        if base.region is not None:
+            # Region guard for EVERY coordinate op (U7/U8 review),
+            # not just the first: a later click/drag-end/scroll
+            # outside the region the agent actually saw is unseen
+            # territory however fresh the frame is.
+            rx, ry, rw, rh = base.region
+            for op in ops:
+                if op["op"] not in ("move", "click", "drag", "scroll"):
+                    continue
+                points = [(op["x"], op["y"])]
+                if op["op"] == "drag":
+                    points.append((op["x2"], op["y2"]))
                 if any(not (rx <= px < rx + rw and ry <= py < ry + rh)
                        for px, py in points):
                     raise HostError(409, "STALE_VIEW",
@@ -1287,16 +1300,13 @@ class HostService:
             current = None
         if not isinstance(current, int) or isinstance(current, bool):
             return None
-        # Monotonic, not the lease clock: settle is a real-time
-        # wait, and a frozen/injected clock must not spin it forever
-        # against an adapter that answers instantly.
-        start = time.monotonic()
+        start = self._monotonic()
         deadline = start + settle_ms / 1000.0
         first_deadline = min(deadline, start + 0.300)
         last_change = start
         seen_new = False
         for _ in range(200):
-            now = time.monotonic()
+            now = self._monotonic()
             if self._cancel.is_set() or self.gw.leases.killed:
                 return "STOPPED"
             if not self._lease_current(lease["lease_id"]):
@@ -1310,7 +1320,7 @@ class HostService:
             limit = first_deadline if not seen_new else min(
                 deadline, last_change + 0.150)
             slice_ms = max(1.0, (limit - now) * 1000)
-            wait_started = time.monotonic()
+            wait_started = self._monotonic()
             try:
                 number = self._wait_slice(adapter, current, slice_ms, gen)
             except HostError as e:
@@ -1318,12 +1328,50 @@ class HostService:
             if number is not None and number > current:
                 current = number
                 seen_new = True
-                last_change = time.monotonic()
+                last_change = self._monotonic()
                 if last_change - wait_started < 0.005:
                     # Instant newer frame every call (fake/buggy
                     # adapter): pace instead of spinning children.
                     time.sleep(0.01)
         return None
+
+    def _prevalidate_expect(self, doc, sess, base):
+        """Resolve and pin every expect reference BEFORE any input
+        (U7/U8 review): a missing/wrong-epoch/out-of-region/corrupt
+        reference at op i must not send ops 0..i-1 first, and a
+        reference evicted/acked/expired mid-batch must not fail an
+        expect that was valid at batch start. Returns
+        (pinned, error_code, error_index); pinned maps op index to
+        (Shot, decoded Frame) held for the batch duration."""
+        from desklib.imaging import ImagingUnavailable
+        pinned = {}
+        for index, op in enumerate(doc["ops"]):
+            if op["op"] != "expect":
+                continue
+            ref = base if not op.get("shot") \
+                else self.cache.get(op["shot"])
+            if ref is None or ref.epoch != sess["epoch"]:
+                return pinned, "EXPECT_FAILED", index
+            if ref.region is not None:
+                rx, ry, rw, rh = ref.region
+                if op["x"] < rx or op["y"] < ry \
+                        or op["x"] + op["w"] > rx + rw \
+                        or op["y"] + op["h"] > ry + rh:
+                    return pinned, "EXPECT_FAILED", index
+            frame = Frame(ref.frame_number, sess["epoch"], ref.data,
+                          ref.sha256)
+            try:
+                with self._timed("decode"):
+                    frame.grey()
+            except ImagingUnavailable as e:
+                if reason_for_error(e) == "PILLOW_MISSING":
+                    return pinned, "IMAGING_UNAVAILABLE", index
+                self.cache.delete(ref.shot_id)
+                self._note_error("FRAME_UNREADABLE",
+                                 reason_for_error(e), e)
+                return pinned, "FRAME_UNREADABLE", index
+            pinned[index] = (ref, frame)
+        return pinned, None, None
 
     def _batch_locked(self, doc, lease, sess, ctx=None, detail=False):
         from desklib.adapter import InputNotSent
@@ -1343,12 +1391,15 @@ class HostService:
         self.gw.audit.append("batch_intent", intent)
         if ctx is not None:
             ctx.update(intent=True, epoch=sess["epoch"])
-        started = self.clock()
+        started = self._monotonic()
         deadline = started + BATCH_DEADLINE_S
         completed, error, typed_chars = 0, None, None
         op_index, op_ms = None, []
         attempted = False
-        for index, op in enumerate(doc["ops"]):
+        pinned_expect, pre_error, pre_index = \
+            self._prevalidate_expect(doc, sess, base)
+        ops_to_run = [] if pre_error is not None else doc["ops"]
+        for index, op in enumerate(ops_to_run):
             attempted = False
             if self._cancel.is_set() or self.gw.leases.killed:
                 error = "STOPPED"
@@ -1356,7 +1407,7 @@ class HostService:
             if not self._lease_current(lease["lease_id"]):
                 error = "LEASE_EXPIRED"
                 break
-            if self.clock() > deadline:
+            if self._monotonic() > deadline:
                 error = "BATCH_DEADLINE"
                 break
             # Per-op sent reset at the seam (the real adapter also
@@ -1389,7 +1440,8 @@ class HostService:
                     self._last_input_frame = self._current_frame(
                         adapter, gen, sess["epoch"])
                 self._run_op(op, deadline, gen, adapter, sess["epoch"],
-                             base_shot_id=doc["base_shot"])
+                             base_shot_id=doc["base_shot"],
+                             pinned_expect=pinned_expect.get(index))
             except _WaitTimeout:
                 error = "WAIT_TIMEOUT"
                 break
@@ -1408,13 +1460,18 @@ class HostService:
                 break
             except InputNotSent as e:
                 # Typed daemon refusal (U7): the message was not
-                # queued (OP_NOT_SENT), or a later type chunk was
-                # refused after typed_chars were accepted
-                # (TYPE_PARTIAL). Stop the batch, keep session/lease.
+                # queued. OP_NOT_SENT only if nothing in the op was
+                # accepted, OP_PARTIAL if earlier messages landed,
+                # TYPE_PARTIAL for type with its character count
+                # (U7/U8 review per-op accounting). Stop the batch,
+                # keep session/lease.
                 if self._stopped(gen):
                     error = "STOPPED"
                 else:
                     error = e.code
+                    if error == "OP_NOT_SENT" and getattr(
+                            e, "accepted", 0):
+                        error = "OP_PARTIAL"
                     typed_chars = getattr(e, "typed_chars", None)
                     self._note_error(error, reason_for_error(e), e)
                 break
@@ -1444,8 +1501,10 @@ class HostService:
             completed += 1
             self.gw.leases.touch("host")
         else:
-            index = len(doc["ops"])
-        if error is not None:
+            index = len(ops_to_run)
+        if pre_error is not None:
+            error, op_index = pre_error, pre_index
+        elif error is not None:
             op_index = index
             # The failed op's time counts too (attempted ops only).
             if attempted and len(op_ms) == completed:
@@ -1467,7 +1526,7 @@ class HostService:
             # for the post-shot, never a reason to lose the batch
             # result or its outcome audit after input already ran.
             remaining_ms = max(
-                0, int((deadline - self.clock()) * 1000))
+                0, int((deadline - self._monotonic()) * 1000))
             try:
                 settle_error = self._settle(
                     min(doc.get("settle_ms", DEFAULT_SETTLE_MS),
@@ -1504,7 +1563,7 @@ class HostService:
             "completed_ops": completed, "error": error, "shot_id": shot_id,
             "shot_sha256": shot_sha, "epoch": sess["epoch"],
             "lease_id": lease["lease_id"],
-            "duration_ms": int((self.clock() - started) * 1000)}
+            "duration_ms": int((self._monotonic() - started) * 1000)}
         if typed_chars is not None:
             outcome_audit["typed_chars"] = typed_chars
         if doc.get("batch_id"):
@@ -1513,7 +1572,7 @@ class HostService:
         return result
 
     def _run_op(self, op, deadline, gen=None, adapter=None, epoch=None,
-                base_shot_id=None):
+                base_shot_id=None, pinned_expect=None):
         a, kind = adapter if adapter is not None else self._adapter, op["op"]
         if a is None:
             raise HostError(409, "STOPPED")
@@ -1541,9 +1600,11 @@ class HostService:
                               gen=gen, adapter=a, epoch=epoch):
                 raise _WaitTimeout()
         elif kind == "expect":
-            self._expect(op, deadline, gen, a, epoch, base_shot_id)
+            self._expect(op, deadline, gen, a, epoch, base_shot_id,
+                         pinned_expect=pinned_expect)
 
-    def _expect(self, op, deadline, gen, adapter, epoch, base_shot_id):
+    def _expect(self, op, deadline, gen, adapter, epoch, base_shot_id,
+                pinned_expect=None):
         """expect (U8): wait until a full-frame region matches the
         same region of a cached shot (op shot, default the batch
         base) within max_diff_pct, else EXPECT_FAILED. Sends no
@@ -1551,7 +1612,11 @@ class HostService:
         shot must contain the expect region (offset-adjusted)."""
         from desklib.imaging import ImagingUnavailable
         ref_id = op.get("shot") or base_shot_id
-        ref = self.cache.get(ref_id) if ref_id else None
+        if pinned_expect is not None:
+            ref, ref_frame = pinned_expect
+        else:
+            ref = self.cache.get(ref_id) if ref_id else None
+            ref_frame = None
         if ref is None or ref.epoch != epoch:
             raise HostError(409, "EXPECT_FAILED")
         x, y, w, h = op["x"], op["y"], op["w"], op["h"]
@@ -1563,8 +1628,10 @@ class HostService:
             if x < rx or y < ry or x + w > rx + rw or y + h > ry + rh:
                 raise HostError(409, "EXPECT_FAILED")
             ref_box = (x - rx, y - ry, x - rx + w, y - ry + h)
-        ref_frame = Frame(ref.frame_number, epoch, ref.data)
-        end = min(deadline, self.clock() + op["timeout_ms"] / 1000.0)
+        if ref_frame is None:
+            ref_frame = Frame(ref.frame_number, epoch, ref.data)
+        end = min(deadline,
+                  self._monotonic() + op["timeout_ms"] / 1000.0)
         while True:
             if self._cancel.is_set():
                 raise HostError(409, "STOPPED")
@@ -1582,7 +1649,7 @@ class HostService:
                 raise
             if diff * 100.0 <= op["max_diff_pct"]:
                 return
-            now = self.clock()
+            now = self._monotonic()
             if now >= end:
                 raise HostError(409, "EXPECT_FAILED")
             self._wait_slice(adapter, cur.number,
@@ -1599,7 +1666,7 @@ class HostService:
         if after_number is None or wait_after is None:
             self.sleep(slice_ms / 1000.0)
             return None
-        started = self.clock()
+        started = self._monotonic()
         try:
             number = wait_after(after_number, int(slice_ms))
         except HostError:
@@ -1612,7 +1679,7 @@ class HostService:
             self._lost("wait_failed", gen=gen, adapter=adapter)
             raise HostError(502, "SESSION_LOST", type(e).__name__,
                             reason=reason) from None
-        elapsed = self.clock() - started
+        elapsed = self._monotonic() - started
         # Pace every wait poll to at least WAIT_PACE_MS (U4 review):
         # a timeout slice paces to the whole slice, and a newer frame
         # arriving instantly (caret blink, video, fake) paces to
@@ -1642,17 +1709,17 @@ class HostService:
         U4 review: comparing only with the previous frame let drift
         pass as stable). Compared frames are discarded, never
         cached as shots."""
-        end = min(deadline, self.clock() + timeout_ms / 1000.0)
+        end = min(deadline, self._monotonic() + timeout_ms / 1000.0)
         if stable:
             anchor = self._current_frame(adapter, gen, epoch)
             with self._timed("decode"):
                 anchor.grey()  # undecodable frame: FRAME_UNREADABLE (U1)
             last = anchor
-            stable_since = self.clock()
+            stable_since = self._monotonic()
             while True:
                 if self._cancel.is_set():
                     raise HostError(409, "STOPPED")
-                now = self.clock()
+                now = self._monotonic()
                 if (now - stable_since) * 1000 >= quiet_ms:
                     return True
                 if now >= end:
@@ -1669,7 +1736,7 @@ class HostService:
                     changed = anchor.diff_fraction(cur) > 0.001
                 if changed:
                     anchor = cur
-                    stable_since = self.clock()
+                    stable_since = self._monotonic()
         reference = self._last_input_frame
         if reference is None or reference.epoch != epoch:
             reference = self._current_frame(adapter, gen, epoch)
@@ -1683,7 +1750,7 @@ class HostService:
                     if reference.diff_fraction(cur) > 0.001:
                         self._last_input_frame = cur  # consume/refresh
                         return True
-            now = self.clock()
+            now = self._monotonic()
             if now >= end:
                 return False
             self._wait_slice(adapter, cur.number,

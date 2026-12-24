@@ -23,10 +23,12 @@ owned by that uid. The protocol has no version byte, so the adapter
 runs a compatibility check against the CLI status at connect time
 and refuses to fall back to CLI typing on mismatch.
 """
+import math
 import os
 import socket
 import stat
 import struct
+import time
 from dataclasses import dataclass
 
 MAX_MESSAGE_LEN = 16 * 1024 * 1024  # transport.rs MAX_MESSAGE_LEN
@@ -309,17 +311,41 @@ class AgentRpc:
     """One connection per request, as the daemon expects."""
 
     def __init__(self, path, timeout_s=30.0, expected_uid=None,
-                 on_socket=None):
+                 on_socket=None, before_send=None):
         if not os.path.isabs(path):
             raise ValueError("daemon socket path must be absolute")
         self._path = str(path)
         self.timeout_s = timeout_s
         self._expected_uid = os.getuid() if expected_uid is None \
             else expected_uid
+        # on_socket(sock, True) registers the socket for STOP
+        # shutdown the moment it exists (before connect, U7/U8
+        # review: registering after connect left a window where
+        # STOP saw no socket and the request then sent input);
+        # on_socket(sock, False) unregisters that exact socket.
+        # before_send() runs after peer-uid verification and
+        # immediately before the frame is sent, so a STOP that
+        # landed during connect (shutdown on an unconnected
+        # socket is a no-op) still prevents the send.
         self._on_socket = on_socket
+        self._before_send = before_send
+
+    @staticmethod
+    def _remaining(deadline, sent):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RpcTimeout("daemon request timed out", sent=sent)
+        return remaining
+
+    def _unregister(self, sock):
+        if self._on_socket is not None:
+            try:
+                self._on_socket(sock, False)
+            except Exception:
+                pass
 
     # -- transport ------------------------------------------------------
-    def _connect(self, timeout_s):
+    def _connect(self, deadline):
         try:
             st = os.lstat(self._path)
         except OSError:
@@ -332,17 +358,22 @@ class AgentRpc:
                 "daemon socket has wrong owner or mode", sent=False)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.settimeout(timeout_s)
+            if self._on_socket is not None:
+                self._on_socket(sock, True)
+            sock.settimeout(self._remaining(deadline, sent=False))
             sock.connect(self._path)
             self._check_peer_uid(sock)
         except RpcTransportError:
+            self._unregister(sock)
             sock.close()
             raise
         except socket.timeout:
+            self._unregister(sock)
             sock.close()
             raise RpcTimeout("daemon connect timed out",
                              sent=False) from None
         except OSError:
+            self._unregister(sock)
             sock.close()
             raise RpcTransportError(
                 "daemon socket connect failed", sent=False) from None
@@ -366,11 +397,15 @@ class AgentRpc:
             raise RpcTransportError(
                 "daemon socket peer uid mismatch", sent=False)
 
-    @staticmethod
-    def _recv_exact(sock, count):
+    def _recv_exact(self, sock, count, deadline):
         chunks = []
         remaining = count
         while remaining:
+            # Total deadline (U7/U8 review): each recv gets only
+            # what is left of the request budget, so a daemon
+            # trickling a byte per socket-timeout cannot hold the
+            # op (and the host op lock) indefinitely.
+            sock.settimeout(self._remaining(deadline, sent=True))
             chunk = sock.recv(remaining)
             if not chunk:
                 raise RpcTransportError(
@@ -381,12 +416,21 @@ class AgentRpc:
 
     def _request(self, body, expect_payload_tag, timeout_s=None):
         timeout = self.timeout_s if timeout_s is None else timeout_s
-        sock = self._connect(timeout)
+        if isinstance(timeout, bool) \
+                or not isinstance(timeout, (int, float)) \
+                or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("bad rpc timeout")
+        deadline = time.monotonic() + timeout
+        sock = self._connect(deadline)
         try:
-            if self._on_socket is not None:
-                self._on_socket(sock)
+            if self._before_send is not None:
+                self._before_send()
             try:
+                sock.settimeout(
+                    self._remaining(deadline, sent=False))
                 sock.sendall(_frame(body))
+            except RpcTimeout:
+                raise
             except socket.timeout:
                 raise RpcTimeout("daemon request send timed out",
                                  sent=True) from None
@@ -394,12 +438,14 @@ class AgentRpc:
                 raise RpcTransportError(
                     "daemon request send failed", sent=True) from None
             try:
-                header = self._recv_exact(sock, 4)
+                header = self._recv_exact(sock, 4, deadline)
                 length = struct.unpack("<I", header)[0]
                 if not 1 <= length <= MAX_MESSAGE_LEN:
                     raise RpcTransportError(
                         "oversized daemon reply", sent=True)
-                reply = self._recv_exact(sock, length)
+                reply = self._recv_exact(sock, length, deadline)
+            except RpcTimeout:
+                raise
             except socket.timeout:
                 raise RpcTimeout("daemon reply timed out",
                                  sent=True) from None
@@ -409,8 +455,7 @@ class AgentRpc:
                 raise RpcTransportError(
                     "daemon reply read failed", sent=True) from None
         finally:
-            if self._on_socket is not None:
-                self._on_socket(None)
+            self._unregister(sock)
             sock.close()
         return _decode_response(reply, expect_payload_tag)
 

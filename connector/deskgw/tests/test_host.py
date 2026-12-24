@@ -164,6 +164,7 @@ def make(clock=None, audit=None, selfcheck_fn=None, **cfgkw):
     # fail; tests inject a passing one unless they test selfcheck itself.
     svc = HostService(gw, cfg, adapter_factory=factory, clock=clock,
                       sleep=advancing_sleep,
+                      monotonic=lambda: clock.t,
                       selfcheck_fn=selfcheck_fn or passing_selfcheck)
     return gw, svc, adapters, clock
 
@@ -836,6 +837,100 @@ class TestInputVocabU8(unittest.TestCase):
              "timeout_ms": 1000}]})
         self.assertEqual(out["error"], "EXPECT_FAILED")
         self.assertTrue(gw.leases.active("host"))
+
+
+    def test_u7u8_review_region_guard_all_coord_ops(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc, mode="control")
+        region = svc.screenshot(region=[10, 10, 32, 24])
+        # First op inside, later ops outside: zero input, STALE.
+        for ops in (
+                [{"op": "move", "x": 20, "y": 20},
+                 {"op": "click", "x": 200, "y": 20,
+                  "button": "left", "count": 1}],
+                [{"op": "move", "x": 20, "y": 20},
+                 {"op": "drag", "x": 20, "y": 20,
+                  "x2": 20, "y2": 200}],
+                [{"op": "key", "chord": "esc"},
+                 {"op": "scroll", "x": 200, "y": 20,
+                  "dx": 0, "dy": 1}]):
+            with self.assertRaises(HostError) as cm:
+                svc.batch({"base_shot": region.shot_id, "ops": ops})
+            self.assertEqual(cm.exception.code, "STALE_VIEW")
+        inputs = [c for c in adapters[0].calls
+                  if c[0] in ("click", "drag", "move", "scroll", "key")]
+        self.assertEqual(inputs, [])
+
+    def test_u7u8_review_expect_prevalidate_and_pin(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc, mode="control")
+        shot = svc.screenshot()
+        # Bad expect reference at index 1: ops before it send
+        # nothing (prevalidated), result names the expect op.
+        out = svc.batch({"base_shot": shot.shot_id,
+                         "settle_ms": 0, "ops": [
+            {"op": "click", "x": 5, "y": 5, "button": "left",
+             "count": 1},
+            {"op": "expect", "x": 0, "y": 0, "w": 10, "h": 10,
+             "max_diff_pct": 0, "timeout_ms": 100,
+             "shot": "s_host_" + "0" * 32}]})
+        self.assertEqual((out["completed_ops"], out["error"],
+                          out["op_index"]),
+                         (0, "EXPECT_FAILED", 1))
+        self.assertNotIn(("click", 5, 5, "left", 1),
+                         adapters[0].calls)
+        self.assertTrue(gw.leases.active("host"))
+        # Pinned: reference evicted from the cache mid-batch (by
+        # the click) still satisfies the expect.
+        shot = svc.screenshot()
+        ref = svc.screenshot()
+        orig_click = adapters[0].click
+        def click_and_evict(x, y, button="left", count=1, **kw):
+            orig_click(x, y, button, count)
+            svc.cache.delete(ref.shot_id)
+        adapters[0].click = click_and_evict
+        out = svc.batch({"base_shot": shot.shot_id, "ops": [
+            {"op": "click", "x": 5, "y": 5, "button": "left",
+             "count": 1},
+            {"op": "expect", "x": 0, "y": 0, "w": W, "h": H,
+             "max_diff_pct": 0, "timeout_ms": 100,
+             "shot": ref.shot_id}]})
+        self.assertEqual((out["completed_ops"], out["error"]),
+                         (2, None))
+
+    def test_u7u8_review_unhashable_mods_bad_batch(self):
+        gw, svc, adapters, _ = make()
+        arm_open(gw, svc, mode="control")
+        shot = svc.screenshot()
+        with self.assertRaises(HostError) as cm:
+            svc.batch({"base_shot": shot.shot_id, "ops": [
+                {"op": "click", "x": 5, "y": 5, "button": "left",
+                 "count": 1, "mods": [["ctrl"]]}]})
+        self.assertEqual(cm.exception.code, "BAD_BATCH")
+        self.assertEqual(cm.exception.op_index, 0)
+
+    def test_u7u8_review_monotonic_pacing_ignores_wall_jump(self):
+        gw, svc, adapters, clock = make()
+        arm_open(gw, svc, mode="control")
+        mono = [1000.0]
+        sleeps = []
+        svc._monotonic = lambda: mono[0]
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            mono[0] += seconds
+        svc.sleep = fake_sleep
+        def jump_wall(after):
+            clock.t += 10000  # wall/lease clock leaps forward
+            adapters[0].frame_seq = after + 1
+        adapters[0].on_wait = jump_wall
+        number = svc._wait_slice(adapters[0],
+                                 adapters[0].frame_seq, 250.0,
+                                 svc._gen)
+        self.assertIsNotNone(number)
+        # Paced to ~150ms of monotonic time despite the wall jump
+        # (wall-based pacing would have slept 0 or negative).
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.150, places=3)
 
 
 class TestHttpOwner(unittest.TestCase):
