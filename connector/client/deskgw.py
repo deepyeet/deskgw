@@ -93,8 +93,8 @@ class Target:
 TARGETS = {
     "host": Target("host", BASE, HOST, "custom.deskgw", "",
                    ("https",), "https", "", True, True),
-    "vm": Target("vm", "https://juju-muse.tail1d4696.ts.net",
-                 "juju-muse.tail1d4696.ts.net", "custom.juju_muse",
+    "vm": Target("vm", "https://vm-muse.tail1d4696.ts.net",
+                 "vm-muse.tail1d4696.ts.net", "custom.vm_muse",
                  "/desktop", ("ssh", "https"), "ssh", "muse-vm",
                  False, False),
 }
