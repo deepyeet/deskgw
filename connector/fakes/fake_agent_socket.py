@@ -222,6 +222,15 @@ def handle(body):
             if scenario == "input-refused":
                 return error_body("Unavailable",
                                   "session input channel is full")
+            if scenario == "type-partial":
+                # ASCII typing arrives as key_batch now: first
+                # typing batch accepted, the rest refused.
+                calls = state.get("rpc_type_calls", 0) + 1
+                state["rpc_type_calls"] = calls
+                if calls > 1:
+                    save_state(path, state)
+                    return error_body(
+                        "Unavailable", "session input channel is full")
             return input_done({"rpc": "key_batch", "events": events,
                                "frame_hex": body.hex()})
         if tag == 21 and len(rest) >= 4:  # unicode_text

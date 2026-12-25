@@ -135,7 +135,7 @@ class AllowlistTests(unittest.TestCase):
     def test_host_allow_type_and_vm_profile(self):
         host,stub=rpc_adapter(allow_type=True)
         host.type_text("hi")
-        self.assertEqual([c[0] for c in stub.calls],["unicode_text"])
+        self.assertEqual([c[0] for c in stub.calls],["key_batch"])  # ASCII: scancodes, not UnicodeText (Windows drops it)
         with self.assertRaises(PolicyError): host.key("ctrl+s")  # allow_type != keys
         vm,stub=rpc_adapter(profile="vm")
         vm.type_text("hi"); vm._validate_chord("ctrl+s")
@@ -293,7 +293,7 @@ class ReasonU2Tests(unittest.TestCase):
         self.assertEqual(cm.exception.reason,"BINARY_UNREADABLE")
         # Socket input failure: CLI_ERROR, typed text never in error.
         a,stub=rpc_adapter(profile="vm")
-        stub.errors["unicode_text"]=RpcTransportError("daemon socket unavailable")
+        stub.errors["key_batch"]=RpcTransportError("daemon socket unavailable")
         with self.assertRaises(AdapterError) as cm: a.type_text("secret")
         self.assertEqual(cm.exception.reason,"CLI_ERROR")
         self.assertNotIn("secret",str(cm.exception))
@@ -487,24 +487,24 @@ class InputVocabU8Tests(unittest.TestCase):
         a,stub=rpc_adapter(profile="vm")
         a.type_text("a\nb\tc\r\nd\re")
         kinds=[(c[0],c[1]) for c in stub.calls]
+        def batch(code):
+            return ("key_batch",([("scancode",code,True),
+                                   ("scancode",code,False)],))
         self.assertEqual(kinds,[
-            ("unicode_text",("a",)),
-            ("key_batch",([("scancode",0x1C,True),
-                           ("scancode",0x1C,False)],)),
-            ("unicode_text",("b",)),
-            ("key_batch",([("scancode",0x0F,True),
-                           ("scancode",0x0F,False)],)),
-            ("unicode_text",("c",)),
-            ("key_batch",([("scancode",0x1C,True),
-                           ("scancode",0x1C,False)],)),  # CRLF: one Enter
-            ("unicode_text",("d",)),
-            ("key_batch",([("scancode",0x1C,True),
-                           ("scancode",0x1C,False)],)),  # lone CR
-            ("unicode_text",("e",))])
-        # Partial count spans segments in original characters.
+            batch(0x1E),   # a (ASCII scancode, not UnicodeText)
+            batch(0x1C),   # Enter
+            batch(0x30),   # b
+            batch(0x0F),   # Tab
+            batch(0x2E),   # c
+            batch(0x1C),   # CRLF: one Enter
+            batch(0x20),   # d
+            batch(0x1C),   # lone CR: Enter
+            batch(0x12)])  # e
+        # Partial count spans segments in original characters:
+        # "ab" batch accepted, Enter batch refused.
         a,stub=rpc_adapter(profile="vm")
-        stub.errors["key_batch"]=RpcError(
-            "Unavailable","session input channel is full")
+        stub.errors["key_batch"]=[None,RpcError(
+            "Unavailable","session input channel is full")]
         with self.assertRaises(TypePartial) as cm:
             a.type_text("ab\ncd")
         self.assertEqual(cm.exception.typed_chars,2)
@@ -513,6 +513,78 @@ class InputVocabU8Tests(unittest.TestCase):
             "Unavailable","session input channel is full")
         with self.assertRaises(InputNotSent):
             a.type_text("\nabc")
+
+    def test_type_ascii_scancodes_shift_and_packing(self):
+        # Windows host drops UnicodeText silently; printable ASCII
+        # must go as US-layout scancode press/release, shifted chars
+        # wrapped in shift (0x2A), packed whole into <=10-event
+        # batches (daemon KeyBatch limit), shift never held across
+        # a batch boundary.
+        a,stub=rpc_adapter(profile="vm")
+        a.type_text("Aa1! -_\\|~`\"'")
+        self.assertEqual([c[0] for c in stub.calls],["key_batch"]*5)
+        batches=[c[1][0] for c in stub.calls]
+        self.assertEqual([len(b) for b in batches],[8,8,10,10,2])
+        def ev(code,pressed): return ("scancode",code,pressed)
+        def tap(code): return [ev(code,True),ev(code,False)]
+        def shifted(code): return [ev(0x2A,True)]+tap(code)+[ev(0x2A,False)]
+        self.assertEqual([e for b in batches for e in b],
+            shifted(0x1E)+tap(0x1E)+tap(0x02)+shifted(0x02)      # Aa1!
+            +tap(0x39)+tap(0x0C)+shifted(0x0C)                   # space -_
+            +tap(0x2B)+shifted(0x2B)+shifted(0x29)+tap(0x29)     # \|~`
+            +shifted(0x28)+tap(0x28))                            # "'
+        # Every printable ASCII char: scancodes only, balanced
+        # press/release per batch, 47 of 95 need shift.
+        import string
+        a,stub=rpc_adapter(profile="vm")
+        a.type_text(string.printable[:95])
+        self.assertEqual({c[0] for c in stub.calls},{"key_batch"})
+        batches=[c[1][0] for c in stub.calls]
+        self.assertTrue(all(1<=len(b)<=10 for b in batches))
+        for b in batches:
+            held=set()
+            for kind,code,pressed in b:
+                self.assertEqual(kind,"scancode")
+                if pressed:
+                    self.assertNotIn(code,held); held.add(code)
+                else:
+                    self.assertIn(code,held); held.discard(code)
+            self.assertEqual(held,set())  # nothing held across batches
+        presses=[code for b in batches for _,code,p in b if p]
+        self.assertEqual(len(presses),95+47)
+        self.assertEqual(presses.count(0x2A),47)
+    def test_type_non_ascii_unicode_fallback_and_mixed(self):
+        # Non-ASCII keeps UnicodeText, chunked at 96; ASCII either
+        # side stays scancode and order is preserved.
+        a,stub=rpc_adapter(profile="vm")
+        a.type_text("é"*200)
+        self.assertEqual([len(c[1][0]) for c in stub.calls],[96,96,8])
+        self.assertEqual({c[0] for c in stub.calls},{"unicode_text"})
+        a,stub=rpc_adapter(profile="vm")
+        a.type_text("abé漢\nZ")
+        self.assertEqual([c[0] for c in stub.calls],
+            ["key_batch","unicode_text","key_batch","key_batch"])
+        self.assertEqual(stub.calls[1][1],("é漢",))
+        # Partial: refused UnicodeText segment after accepted ASCII
+        # counts only the accepted prefix; refused first ASCII
+        # batch is InputNotSent, later batch TypePartial by chars.
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["unicode_text"]=RpcError(
+            "Unavailable","session input channel is full")
+        with self.assertRaises(TypePartial) as cm:
+            a.type_text("abé")
+        self.assertEqual((cm.exception.typed_chars,cm.exception.accepted),(2,1))
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["key_batch"]=[None,RpcError(
+            "Unavailable","session input channel is full")]
+        with self.assertRaises(TypePartial) as cm:
+            a.type_text("abcdef")  # batches of 5 + 1 unshifted chars
+        self.assertEqual((cm.exception.typed_chars,cm.exception.accepted),(5,1))
+        a,stub=rpc_adapter(profile="vm")
+        stub.errors["key_batch"]=RpcError(
+            "Unavailable","session input channel is full")
+        with self.assertRaises(InputNotSent):
+            a.type_text("Hello!")
 
     def test_u7u8_review_partial_accounting_and_releases(self):
         # Move accepted, button press typed-refused: OP_PARTIAL,
@@ -618,8 +690,10 @@ class FakeIntegrationTests(unittest.TestCase):
             <= {"daemon","cert","connect","status","disconnect"})
         rpc=[e["rpc"] for e in self.rpc_recorded()]
         for name in ("mouse_move","mouse_button","key_batch",
-                     "unicode_text","screenshot","wait_frame"):
+                     "screenshot","wait_frame"):
             self.assertIn(name,rpc)
+        # ASCII typing is scancodes: no UnicodeText (Windows drops it).
+        self.assertNotIn("unicode_text",rpc)
         log_text=self.log.read_text()
         self.assertNotIn(SECRET,log_text)
         self.assertNotIn("hello",log_text)
@@ -649,7 +723,15 @@ class FakeIntegrationTests(unittest.TestCase):
         with self.assertRaises(AdapterError): self.a.screenshot()
     def test_type_chunking_and_status_shapes(self):
         self.a.connect()
-        self.a.type_text("x"*200)  # 96+96+8 chunks, none over the limit
+        # ASCII: 200 unshifted chars pack 5 per <=10-event KeyBatch.
+        self.a.type_text("x"*200)
+        batches=[e["events"] for e in self.rpc_recorded()
+                 if e["rpc"]=="key_batch"]
+        self.assertEqual([len(b) for b in batches],[10]*40)
+        self.assertNotIn("unicode_text",
+                         [e["rpc"] for e in self.rpc_recorded()])
+        # Non-ASCII: UnicodeText chunks of 96+96+8, none over limit.
+        self.a.type_text("é"*200)
         chunks=[e["text_len"] for e in self.rpc_recorded()
                 if e["rpc"]=="unicode_text"]
         self.assertEqual(chunks,[96,96,8])
@@ -666,9 +748,11 @@ class FakeIntegrationTests(unittest.TestCase):
     def test_hyphen_text_and_scroll_notches(self):
         self.a.connect()
         self.a.type_text("- item --help")  # no argv: no flag smuggling
-        chunks=[e["text_len"] for e in self.rpc_recorded()
-                if e["rpc"]=="unicode_text"]
-        self.assertEqual(chunks,[len("- item --help")])
+        batches=[e["events"] for e in self.rpc_recorded()
+                 if e["rpc"]=="key_batch"]
+        self.assertEqual([len(b) for b in batches],[10,10,6])
+        self.assertNotIn("unicode_text",
+                         [e["rpc"] for e in self.rpc_recorded()])
         self.assertNotIn("--help",self.log.read_text())
         self.a.scroll(10,10,2,-3)
         wheels=[(e["delta"],e["horizontal"]) for e in self.rpc_recorded()
@@ -740,7 +824,7 @@ class FakeIntegrationTests(unittest.TestCase):
         self.set_scenario("type-partial")
         with self.assertRaises(TypePartial) as cm:
             self.a.type_text("x"*200)
-        self.assertEqual(cm.exception.typed_chars,96)
+        self.assertEqual(cm.exception.typed_chars,5)  # first 5-char KeyBatch
         self.a.disconnect()
     def test_daemon_start_failure_stops_daemon(self):
         calls=[]

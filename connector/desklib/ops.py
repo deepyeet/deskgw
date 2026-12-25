@@ -52,7 +52,32 @@ KEY_SCANCODES = {
     "insert": 0xE052}
 MAX_SCREENSHOT_BYTES = 33554432
 MAX_TYPE_CHARS = 4096
-TYPE_CHUNK_CHARS = 96  # UnicodeText hard limit in 0.2.0
+TYPE_CHUNK_CHARS = 96  # UnicodeText hard limit in 0.2.0 (non-ASCII runs)
+TYPE_KEY_BATCH_EVENTS = 10  # daemon KeyBatch hard limit (agent_rpc)
+# Printable ASCII is typed as US-layout scancodes, not UnicodeText:
+# the Windows host session silently drops RDP unicode keyboard
+# events (tag 21 reports completed, nothing is typed) while
+# scancode chords land. Non-ASCII has no layout-independent
+# scancode, so it keeps the UnicodeText path. Assumes a US layout
+# with Caps Lock off, same as the KEY_SCANCODES chords (and the
+# X11 backend's layout check).
+def _ascii_keys():
+    pairs = [(" ", "space", False)]
+    for c in (chr(n) for n in range(ord("a"), ord("z") + 1)):
+        pairs += [(c, c, False), (c.upper(), c, True)]
+    for digit, shifted in zip("1234567890", "!@#$%^&*()"):
+        pairs += [(digit, digit, False), (shifted, digit, True)]
+    for plain, name, shifted in (
+            ("-", "minus", "_"), ("=", "equals", "+"),
+            ("[", "lbracket", "{"), ("]", "rbracket", "}"),
+            ("\\", "backslash", "|"), (";", "semicolon", ":"),
+            ("'", "quote", '"'), ("`", "backtick", "~"),
+            (",", "comma", "<"), (".", "period", ">"),
+            ("/", "slash", "?")):
+        pairs += [(plain, name, False), (shifted, name, True)]
+    return {char: (KEY_SCANCODES[name], shift)
+            for char, name, shift in pairs}
+_ASCII_KEYS = _ascii_keys()  # char -> (scancode, needs_shift)
 WHEEL_NOTCH = 120      # RDP wheel delta per notch; scroll dx/dy are notches
 WAIT_FRAME_GRACE_S = 5.0  # socket grace past a wait slice (U4/U7)
 _STATE_MAP = {"Connected": "ready", "Connecting": "connecting",
@@ -459,40 +484,70 @@ class InputOps:
             self._rpc_input(lambda rpc, d=delta: rpc.wheel(d, True))
 
     def type_text(self, text):
-        """Chunked UnicodeText (<=96 chars/message) over the socket:
-        text never transits argv, logs or exceptions (U7). The whole
-        text is checked before the first chunk (U1), so a control
-        character at position 100 cannot leave 96 chars typed. A
-        typed refusal on the first segment is InputNotSent; on a
-        later segment, TypePartial with the accepted character
-        count. Newline becomes Enter and tab becomes Tab (U8) as
-        scancode press+release; CRLF is one Enter, a lone CR is
-        Enter too, so Windows line endings never double-fire."""
+        """Printable ASCII as scancode KeyBatch events, non-ASCII as
+        chunked UnicodeText (<=96 chars/message): the Windows host
+        silently drops RDP unicode events (see _ASCII_KEYS), so only
+        characters with no US-layout scancode take that path. ASCII
+        chars pack whole into <=10-event batches (2 events, 4 when
+        shifted incl. shift press+release), never splitting a char
+        or leaving shift held across a batch, so a typed refusal
+        means that batch typed nothing and partial counts stay
+        exact. Text never transits argv, logs or exceptions (U7).
+        The whole text is checked before the first segment (U1), so
+        a control character at position 100 cannot leave a prefix
+        typed. A typed refusal on the first segment is
+        InputNotSent; on a later segment, TypePartial with the
+        accepted character count. Newline becomes Enter and tab
+        becomes Tab (U8) as scancode press+release; CRLF is one
+        Enter, a lone CR is Enter too, so Windows line endings
+        never double-fire."""
         self._begin_op()
         self._check_type_allowed()
         check_type_text(text)
         segments = []  # (kind, value, original_char_count)
+        events, chars = [], 0  # pending ASCII batch
+        run = []  # pending non-ASCII chars
+        def flush_keys():
+            nonlocal events, chars
+            if events:
+                segments.append(("keys", tuple(events), chars))
+                events, chars = [], 0
+        def flush_run():
+            nonlocal run
+            if run:
+                segments.append(("text", "".join(run), len(run)))
+                run = []
         i = 0
         while i < len(text):
             c = text[i]
-            if c == "\r" and text[i:i + 2] == "\r\n":
-                segments.append(("key", "enter", 2))
-                i += 2
-            elif c in "\n\r":
-                segments.append(("key", "enter", 1))
-                i += 1
-            elif c == "\t":
-                segments.append(("key", "tab", 1))
-                i += 1
+            if c in "\n\r\t":
+                flush_keys(); flush_run()
+                crlf = c == "\r" and text[i:i + 2] == "\r\n"
+                code = KEY_SCANCODES["tab" if c == "\t" else "enter"]
+                segments.append(("keys", (("scancode", code, True),
+                                          ("scancode", code, False)),
+                                 2 if crlf else 1))
+                i += 2 if crlf else 1
+            elif c in _ASCII_KEYS:
+                flush_run()
+                code, shift = _ASCII_KEYS[c]
+                char_events = [("scancode", code, True),
+                               ("scancode", code, False)]
+                if shift:
+                    shift_code = KEY_SCANCODES["shift"]
+                    char_events = [("scancode", shift_code, True)] \
+                        + char_events \
+                        + [("scancode", shift_code, False)]
+                if len(events) + len(char_events) \
+                        > TYPE_KEY_BATCH_EVENTS:
+                    flush_keys()
+                events += char_events; chars += 1; i += 1
             else:
-                j = i
-                while j < len(text) and text[j] not in "\n\r\t":
-                    j += 1
-                run = text[i:j]
-                for k in range(0, len(run), TYPE_CHUNK_CHARS):
-                    chunk = run[k:k + TYPE_CHUNK_CHARS]
-                    segments.append(("text", chunk, len(chunk)))
-                i = j
+                flush_keys()
+                run.append(c); i += 1
+                if len(run) == TYPE_CHUNK_CHARS:
+                    flush_run()
+        flush_keys(); flush_run()
         typed = 0
         for kind, value, count in segments:
             try:
@@ -500,10 +555,8 @@ class InputOps:
                     self._rpc_input(
                         lambda rpc, c=value: rpc.unicode_text(c))
                 else:
-                    code = KEY_SCANCODES[value]
-                    self._rpc_input(lambda rpc, code=code: rpc.key_batch(
-                        [("scancode", code, True),
-                         ("scancode", code, False)]))
+                    self._rpc_input(
+                        lambda rpc, e=value: rpc.key_batch(list(e)))
             except InputNotSent:
                 if typed == 0:
                     raise

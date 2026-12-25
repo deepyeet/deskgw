@@ -24,3 +24,9 @@ lease kept; an unconfirmed button/modifier release is
 outcome-unknown. RPC timeouts are total request deadlines, and
 the socket registers for STOP before connect).
 disconnect also stops the daemon.
+Typing: printable ASCII goes as US-layout scancode KeyBatch events
+(shift-wrapped, packed whole into <=10-event batches) because the
+Windows host session silently drops RDP UnicodeText events while
+reporting success; only non-ASCII (no layout-independent scancode)
+still uses UnicodeText, chunked at 96 chars. Assumes US layout,
+Caps Lock off.
