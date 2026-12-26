@@ -66,7 +66,8 @@ Rules (extending `LeaseManager`, which today leases only `lr-write`):
   `403 ARM_VIA_DESKGWCTL`. The agent may *ask the owner* in chat; it cannot
   arm, extend, or re-arm.
 - `deskgwctl arm host [--control] [--minutes N] [--reason TEXT]`.
-  Default 30 minutes, maximum 60, idle timeout 10 minutes (host is *not*
+  Default 30 minutes, configured maximum 60 by default and
+  owner-raisable to 480 (2026-12-26), idle timeout 10 minutes (host is *not*
   idle-exempt the way `lr-write` is; U10: idle closes the session and
   suspends the lease until its original expiry, reopening without
   re-arm raises the epoch). No renewal: arming while

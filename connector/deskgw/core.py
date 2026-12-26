@@ -30,6 +30,8 @@ DEFAULT_MINUTES = 30
 HOST_MAX_MINUTES_CEILING = 480
 HOST_DEFAULT_MAX_MINUTES = 60
 MAX_MINUTES = 60
+# Host entry is the ceiling only; arm() uses the configured
+# host_max_minutes for host scope, never this dict.
 MAX_MINUTES_BY_SCOPE = {"host": HOST_MAX_MINUTES_CEILING,
                         "lr-write": 480}  # lr real lease up to 8h (v3)
 IDLE_SECONDS = 600
