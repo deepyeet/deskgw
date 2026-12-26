@@ -23,8 +23,15 @@ SCOPES = ("lr-read", "lr-write", "lr-write-test", "host")
 LEASE_SCOPES = frozenset({"lr-write", "host"})
 HOST_MODES = ("view", "control")
 DEFAULT_MINUTES = 30
+# Host lease ceiling: owner-configurable via host_rdp.lease_max_minutes
+# (Ansible deskgw_host_rdp_lease_max_minutes), default 60, hard ceiling
+# 480 (8h, matching lr-write). Raising the configured max is an owner
+# config decision; the code ceiling only bounds it.
+HOST_MAX_MINUTES_CEILING = 480
+HOST_DEFAULT_MAX_MINUTES = 60
 MAX_MINUTES = 60
-MAX_MINUTES_BY_SCOPE = {"host": 60, "lr-write": 480}  # lr real lease up to 8h (v3)
+MAX_MINUTES_BY_SCOPE = {"host": HOST_MAX_MINUTES_CEILING,
+                        "lr-write": 480}  # lr real lease up to 8h (v3)
 IDLE_SECONDS = 600
 IDLE_EXEMPT = frozenset({"lr-write"})  # host is NOT idle-exempt (DESIGN-RDP s2)
 LR_WRITE_OPS = frozenset({"develop-apply", "restore", "export"})
@@ -342,12 +349,13 @@ class LeaseManager:
     """
 
     def __init__(self, audit, clock=time.time, host_enabled=False,
-                 host_max_minutes=60):
+                 host_max_minutes=HOST_DEFAULT_MAX_MINUTES):
         self.audit, self.clock = audit, clock
         self.host_enabled = bool(host_enabled)
         if not isinstance(host_max_minutes, int) or isinstance(host_max_minutes, bool) \
-                or not 1 <= host_max_minutes <= 60:
-            raise PolicyError("host_max_minutes must be 1..60")
+                or not 1 <= host_max_minutes <= HOST_MAX_MINUTES_CEILING:
+            raise PolicyError(
+                f"host_max_minutes must be 1..{HOST_MAX_MINUTES_CEILING}")
         self.host_max_minutes = host_max_minutes
         self._lock = threading.RLock()
         self._leases = {}  # scope -> {expires,last_used,reason,armed_at,mode,lease_id}
@@ -756,7 +764,8 @@ class Gateway:
     host_rdp is configured; None = host routes refuse (default)."""
 
     def __init__(self, audit_path=None, signer=None, clock=time.time,
-                 host_enabled=False, host_max_minutes=60,
+                 host_enabled=False,
+                 host_max_minutes=HOST_DEFAULT_MAX_MINUTES,
                  lease_manager_factory=None):
         self.audit = AuditLog(audit_path, clock)
         # lease_manager_factory(audit, clock) is for the agent-owned

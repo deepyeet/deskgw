@@ -3,8 +3,9 @@ owner-enroll (one-time passkey enrollment code, U11), pending
 (show the agent's pending arm request). Unix socket, peer-uid checked.
 Arm: `arm lr-write --minutes 480 --reason edits`;
      `arm host [--control] [--minutes 30] [--reason TEXT]` (view default,
-     control requires reason, max 60, no renewal/upgrade; host_rdp must be
-     enabled in gateway config or arm is refused).
+     control requires reason, max = configured lease_max_minutes
+     (default 60, owner-configurable to 480), no renewal/upgrade;
+     host_rdp must be enabled in gateway config or arm is refused).
 Stop host only (Lightroom unaffected): `revoke host`. `kill` stops all.
 Phone passkey page (separate listener) arms only with a per-arm
 assertion; `owner-enroll` prints its one-time enrollment code.

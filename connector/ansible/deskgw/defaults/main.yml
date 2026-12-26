@@ -46,6 +46,7 @@ deskgw_host_rdp_binary_sha256: ""   # mandatory pin when enabled
 deskgw_host_rdp_password_file: "/var/lib/deskgw/host-rdp-password"  # raw password path only, 0600 deskgw
 deskgw_host_rdp_width: 1600
 deskgw_host_rdp_height: 1000
+# Owner-configurable host lease cap: default 60, code ceiling 480.
 deskgw_host_rdp_lease_max_minutes: 60
 # Owner passkey page (U11, DESIGN-RDP s8): separate loopback
 # listener 127.0.0.1:58792, served as tailscale serve 8444 and

@@ -146,7 +146,7 @@ class HostConfig:
             return cls(enabled=False,
                        password_file=cfg.password_file,
                        lease_max_minutes=cfg.lease_max_minutes
-                       if 1 <= cfg.lease_max_minutes <= 60 else 60)
+                       if 1 <= cfg.lease_max_minutes <= 480 else 60)
         cfg.validate()
         return cfg
 
@@ -182,8 +182,8 @@ class HostConfig:
             raise PolicyError("host_rdp.password_file must be an absolute password file path")
         if not (320 <= self.width <= 7680 and 240 <= self.height <= 4320):
             raise PolicyError("host_rdp width/height out of adapter bounds")
-        if not 1 <= self.lease_max_minutes <= 60:
-            raise PolicyError("host_rdp.lease_max_minutes must be 1..60")
+        if not 1 <= self.lease_max_minutes <= 480:
+            raise PolicyError("host_rdp.lease_max_minutes must be 1..480")
         if not 10 <= self.shot_ttl_seconds <= 3600:
             raise PolicyError("host_rdp.shot_ttl_seconds must be 10..3600")
         if not Path(self.runtime_dir).is_absolute():

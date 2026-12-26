@@ -455,7 +455,7 @@ host view-only. No gate is waived by "the fake passes".
 4. **Host control, supervised:** owner arms `control` 15 min, typing in
    Lightroom search/numeric fields, batch stale-view refusal, expiry
    mid-batch leaves no key/mouse held, clipboard/drives unavailable.
-5. **Normal use:** default 30 min, max 60. Any failure in 3-4 returns to
+5. **Normal use:** default 30 min, configured max 60 by default, owner-raisable to 480 (2026-12-26). Any failure in 3-4 returns to
    view-only or disabled; rollback per section 10.
 
 Work units (routing per standing ladder; reviewer is never the

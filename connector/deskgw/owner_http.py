@@ -780,7 +780,7 @@ enter the one-time code, register this phone's passkey.</p>
 <p id=st></p><p id=pending></p>
 <label>Mode <select id=mode><option>view</option>
 <option>control</option></select></label>
-<label>Minutes <input id=minutes type=number value=30 min=1 max=60>
+<label>Minutes <input id=minutes type=number value=30 min=1 max=480>
 </label>
 <label>Reason <input id=reason></label>
 <button id=arm>Arm with passkey</button>

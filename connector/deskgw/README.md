@@ -1,7 +1,7 @@
 # deskgw U2 core
 
 Leases (lr-write leased 480m max idle-exempt; host view/control leased
-30m default/60m max/10m idle, no renewal/upgrade, disabled by default),
+30m default, configured max 60m by default and owner-raisable to 480m, 10m idle, no renewal/upgrade, disabled by default),
 session states + epoch, disconnect revokes host lease, kill switch,
 audit JSONL hash-chain (0600, verified on open, per-event schema;
 U9 durability: append returns only after write-all + fsync, parent-dir

@@ -197,9 +197,14 @@ class TestHostConfig(unittest.TestCase):
                     {"cert_sha256": ""}, {"binary_sha256": ""},
                     {"binary": "ironrdp-agent"},
                     {"password_file": "relative"},
-                    {"lease_max_minutes": 61}, {"width": 10}]:
+                    {"lease_max_minutes": 481}, {"lease_max_minutes": 0},
+                    {"width": 10}]:
             with self.assertRaises(PolicyError, msg=str(bad)):
                 HostConfig.from_dict({**base, **bad})
+        # Owner-raised cap: 61..480 valid config (default remains 60).
+        self.assertEqual(HostConfig.from_dict(base).lease_max_minutes, 60)
+        self.assertEqual(HostConfig.from_dict(
+            {**base, "lease_max_minutes": 480}).lease_max_minutes, 480)
         cfg = HostConfig.from_dict({**base, "host": "100.68.1.2"})
         self.assertEqual(cfg.target_config("view").input_level, "none")
         self.assertEqual(cfg.target_config("control").input_level, "full")
@@ -211,7 +216,7 @@ class TestHostLease(unittest.TestCase):
         gw, svc, _, _ = make()
         with self.assertRaises(PolicyError):  # control needs reason
             gw.leases.arm("host", 30, "", mode="control")
-        with self.assertRaises(PolicyError):  # max 60
+        with self.assertRaises(PolicyError):  # default max 60
             gw.leases.arm("host", 61, mode="view")
         lease = gw.leases.arm("host", 30)  # default view
         self.assertEqual(lease["mode"], "view")
@@ -223,6 +228,16 @@ class TestHostLease(unittest.TestCase):
         gw.leases.arm("host", 15, "edit", mode="control")
         self.assertEqual(gw.leases.require("host", mode="control")["mode"],
                          "control")
+
+    def test_owner_raised_max_allows_long_lease_to_ceiling(self):
+        gw, svc, _, _ = make(lease_max_minutes=480)
+        lease = gw.leases.arm("host", 480, "long session", mode="control")
+        self.assertEqual(lease["expires"] - lease["armed_at"], 480 * 60)
+        gw.leases.revoke_host("test")
+        with self.assertRaises(PolicyError):  # ceiling is 480, not open
+            gw.leases.arm("host", 481, mode="view")
+        with self.assertRaises(PolicyError):  # config ceiling enforced
+            make(lease_max_minutes=481)
 
     def test_disabled_gateway_refuses_arm_and_session(self):
         gw = Gateway(signer=Ed25519Signer(b"\x03" * 32))
